@@ -96,6 +96,19 @@ namespace Scalpel.Enterprise
                 case "hotspots":
                     FindHotspots();
                     break;
+                case "routes":
+                    var routeRepos = new List<string>();
+                    for (int i = 1; i < args.Length; i++)
+                    {
+                        if (args[i] == "--repos" && i + 1 < args.Length)
+                        {
+                            routeRepos.AddRange(args[i + 1].Split(',').Select(r => r.Trim()).Where(r => r.Length > 0));
+                            i++;
+                        }
+                    }
+                    if (routeRepos.Count == 0) routeRepos.Add(Directory.GetCurrentDirectory());
+                    PrintAndExportRoutes(MapRepositoryRoutes(routeRepos, fromApi: false));
+                    break;
                 default:
                     ShowHelp();
                     break;
@@ -169,30 +182,11 @@ namespace Scalpel.Enterprise
                         if (cached != null) results.Add(cached);
                         continue;
                     }
-                    else if (IsRepositoryUrl(repo))
-                    {
-                        var (repoUrl, branchName) = ParseRepositoryUrl(repo);
-                        tempDir = CloneRepository(repoUrl, branchName, allowSsh: !fromApi);
-                        if (string.IsNullOrEmpty(tempDir))
-                        {
-                            _logger.Warning($"Failed to clone repository: {RedactRepository(repo)}");
-                            continue;
-                        }
-                        workDir = tempDir;
-                        display = RedactRepository(repoUrl);
-                    }
-                    else if ((!fromApi || AllowLocalRepositories) && Directory.Exists(repo))
-                    {
-                        workDir = Path.GetFullPath(repo);
-                        display = workDir;
-                    }
-                    else
-                    {
-                        _logger.Warning(fromApi && !AllowLocalRepositories
-                            ? $"Rejected repository '{repo}': only https:// repository URLs are accepted."
-                            : $"Repository not found: {repo}");
-                        continue;
-                    }
+                    var opened = OpenRepository(repo, fromApi);
+                    if (opened == null) continue;
+                    tempDir = opened.TempDir;
+                    workDir = opened.WorkDir;
+                    display = opened.Display;
 
                     var ctx = new RepoContext(workDir, pattern);
                     var analysis = string.IsNullOrEmpty(requirementId)
@@ -216,6 +210,122 @@ namespace Scalpel.Enterprise
             }
 
             return results;
+        }
+
+        private void PrintAndExportRoutes(RouteMapResult result)
+        {
+            foreach (var service in result.Services)
+            {
+                Console.WriteLine($"\n🌐 {service.Service}: {service.Endpoints.Count} endpoint(s)");
+                foreach (var e in service.Endpoints)
+                {
+                    Console.WriteLine($"   {e.HttpMethod,-7} {e.Route,-45} {e.Handler}  ({e.File}:{e.Line})");
+                }
+            }
+
+            if (result.Warnings.Count > 0)
+            {
+                Console.WriteLine($"\n⚠️  {result.Warnings.Count} route(s) could not be resolved:");
+                foreach (var w in result.Warnings)
+                {
+                    Console.WriteLine($"   {w.Service}: {w.File}:{w.Line}  {w.Message}");
+                }
+            }
+
+            var outputDir = Path.GetFullPath(_config.OutputDirectory);
+            Directory.CreateDirectory(outputDir);
+            var path = Path.Combine(outputDir, "api-endpoints.json");
+            File.WriteAllText(path, JsonSerializer.Serialize(result, new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true }));
+            _logger.Success($"Endpoints exported to: {path}");
+        }
+
+        /// <summary>A repository ready to read: its working directory, a display name, and a temp clone to delete (if any).</summary>
+        private sealed record OpenedRepository(string WorkDir, string Display, string? TempDir);
+
+        /// <summary>
+        /// Clones a remote URL into a temp directory, or uses a local path (CLI, or API with
+        /// SCALPEL_ALLOW_LOCAL_REPOS=true). Returns null when the repository is rejected or unavailable.
+        /// The caller must delete <see cref="OpenedRepository.TempDir"/> when done.
+        /// </summary>
+        private OpenedRepository? OpenRepository(string repo, bool fromApi, bool shallow = false)
+        {
+            if (IsRepositoryUrl(repo))
+            {
+                var (repoUrl, branchName) = ParseRepositoryUrl(repo);
+                var tempDir = CloneRepository(repoUrl, branchName, allowSsh: !fromApi, shallow: shallow);
+                if (string.IsNullOrEmpty(tempDir))
+                {
+                    _logger.Warning($"Failed to clone repository: {RedactRepository(repo)}");
+                    return null;
+                }
+                return new OpenedRepository(tempDir, RedactRepository(repoUrl), tempDir);
+            }
+
+            if ((!fromApi || AllowLocalRepositories) && Directory.Exists(repo))
+            {
+                var path = Path.GetFullPath(repo);
+                return new OpenedRepository(path, path, null);
+            }
+
+            _logger.Warning(fromApi && !AllowLocalRepositories
+                ? $"Rejected repository '{repo}': only https:// repository URLs are accepted."
+                : $"Repository not found: {repo}");
+            return null;
+        }
+
+        /// <summary>
+        /// Phase 1 of the API dependency map: the HTTP endpoints each repository (service) exposes.
+        /// Service names are the repository names, de-duplicated (orders, orders-2) like merged reports.
+        /// </summary>
+        public RouteMapResult MapRepositoryRoutes(IEnumerable<string> repositories, bool fromApi)
+        {
+            var services = new List<ServiceEndpoints>();
+            var warnings = new List<RouteWarning>();
+            var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var repo in repositories)
+            {
+                string? tempDir = null;
+                try
+                {
+                    _logger.Info($"Mapping routes: {RedactRepository(repo)}");
+                    string workDir;
+                    string display;
+
+                    var sampleDir = IsSampleRepository(repo) ? EnsureSampleClone() : null;
+                    if (sampleDir != null)
+                    {
+                        workDir = sampleDir;
+                        display = RedactRepository(_config.SampleRepository!);
+                    }
+                    else
+                    {
+                        var opened = OpenRepository(repo, fromApi, shallow: true);
+                        if (opened == null) continue;
+                        tempDir = opened.TempDir;
+                        workDir = opened.WorkDir;
+                        display = opened.Display;
+                    }
+
+                    var baseName = RepositoryShortName(display);
+                    var name = baseName;
+                    for (var n = 2; !usedNames.Add(name); n++) name = $"{baseName}-{n}";
+
+                    var (endpoints, routeWarnings) = RouteExtractor.ExtractFromRepository(name, workDir);
+                    services.Add(new ServiceEndpoints(name, endpoints
+                        .OrderBy(e => e.Route, StringComparer.OrdinalIgnoreCase)
+                        .ThenBy(e => e.HttpMethod, StringComparer.Ordinal)
+                        .ToList()));
+                    warnings.AddRange(routeWarnings);
+                    _logger.Info($"[ROUTES] {name}: {endpoints.Count} endpoint(s), {routeWarnings.Count} warning(s)");
+                }
+                finally
+                {
+                    if (tempDir != null) DeleteDirectoryQuietly(tempDir);
+                }
+            }
+
+            return new RouteMapResult(services, warnings);
         }
 
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, AnalysisResult> _sampleAnalysisCache = new();
@@ -270,7 +380,14 @@ namespace Scalpel.Enterprise
                             // fetch only updates refs atomically, so concurrent readers are unaffected.
                             var fetch = GitRunner.Run(new[] { "fetch", "--prune", "--quiet", "origin" }, path, CloneTimeout);
                             if (fetch.ExitCode == 0)
+                            {
+                                // Fetch updates history only. Route mapping reads the checked-out files, so move
+                                // the working tree to the latest default branch too (this clone is ours alone).
+                                var reset = GitRunner.Run(new[] { "reset", "--hard", "--quiet", "origin/HEAD" }, path, TimeSpan.FromMinutes(2));
+                                if (reset.ExitCode != 0)
+                                    _logger.Warning($"Could not update sample working tree: {reset.Error}");
                                 _logger.Info("Sample repository refreshed");
+                            }
                             else
                                 _logger.Warning($"Could not refresh sample repository (using cached copy): {fetch.Error}");
                             _sampleLastRefreshUtc = DateTime.UtcNow;
@@ -418,7 +535,7 @@ namespace Scalpel.Enterprise
             return (repositoryUrl, branchName);
         }
 
-        private string? CloneRepository(string repositoryUrl, string? branchName = null, bool allowSsh = true)
+        private string? CloneRepository(string repositoryUrl, string? branchName = null, bool allowSsh = true, bool shallow = false)
         {
             if (!InputValidator.IsValidCloneUrl(repositoryUrl, allowSsh))
             {
@@ -444,6 +561,12 @@ namespace Scalpel.Enterprise
 
                 // Each value is its own argv entry; "--" ends option parsing before the positional arguments.
                 var cloneArgs = new List<string> { "clone", "--no-recurse-submodules" };
+                if (shallow)
+                {
+                    // Only the latest source is needed (e.g. route mapping): far smaller and faster than full history.
+                    cloneArgs.Add("--depth");
+                    cloneArgs.Add("1");
+                }
                 if (branchName != null)
                 {
                     cloneArgs.Add("--branch");
@@ -1192,6 +1315,64 @@ namespace Scalpel.Enterprise
                 catch (Exception ex)
                 {
                     _logger.Error($"Impact API error: {ex.Message}");
+                    ctx.Response.StatusCode = 500;
+                    await ctx.Response.WriteAsync("Server error");
+                }
+                finally
+                {
+                    _apiConcurrency.Release();
+                }
+            });
+
+            // API dependency map, phase 1: the HTTP endpoints each repository (service) exposes.
+            app.MapPost("/api/routes", async (HttpContext ctx) =>
+            {
+                var rejection = WebRequestGuard.Check(ctx.Request, loopbackOnly);
+                if (rejection != null)
+                {
+                    ctx.Response.StatusCode = rejection.Value.status;
+                    await ctx.Response.WriteAsync(rejection.Value.reason);
+                    return;
+                }
+
+                GenerateRequest? request;
+                try
+                {
+                    request = await JsonSerializer.DeserializeAsync<GenerateRequest>(ctx.Request.Body);
+                }
+                catch (JsonException)
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    await ctx.Response.WriteAsync("Request body is not valid JSON");
+                    return;
+                }
+                request ??= new GenerateRequest();
+
+                var validationError = ValidateApiRequest(request);
+                if (validationError != null)
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    await ctx.Response.WriteAsync(validationError);
+                    return;
+                }
+
+                if (!await _apiConcurrency.WaitAsync(TimeSpan.Zero))
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                    await ctx.Response.WriteAsync("The server is busy with other reports. Please try again shortly.");
+                    return;
+                }
+
+                try
+                {
+                    var repos = request.Repositories!.Select(r => r.Trim()).ToList();
+                    var result = await Task.Run(() => MapRepositoryRoutes(repos, fromApi: true));
+                    ctx.Response.ContentType = "application/json";
+                    await ctx.Response.WriteAsync(JsonSerializer.Serialize(result, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error($"Routes API error: {ex.Message}");
                     ctx.Response.StatusCode = 500;
                     await ctx.Response.WriteAsync("Server error");
                 }
@@ -2043,6 +2224,9 @@ COMMANDS:
   impact <filepath>          Show impact analysis for a specific file
   report <format>            Generate report (html|json|csv|markdown)
   hotspots                  Find code hotspots (high change + complexity)
+  routes [--repos ...]       List the HTTP endpoints each repository (service)
+                             exposes (controllers + minimal APIs); writes
+                             scalpel-reports/api-endpoints.json
 
 ANALYSIS OPTIONS:
   --repos <repo1,repo2,...>  Specify multiple repository URLs or paths
@@ -2065,6 +2249,8 @@ EXAMPLES:
                                                (Requirement across multiple repos)
   scalpel analyze --pm Req123                   (Requirement with PM enrichment)
   scalpel analyze --repos /path/to/repo1 --pm  (Full analysis with PM data)
+  scalpel routes --repos /path/to/orders,/path/to/billing
+                                               (Endpoints exposed by each service)
 
 PM INTEGRATION:
   The --pm flag enriches HTML reports with ticket data from your PM platform:

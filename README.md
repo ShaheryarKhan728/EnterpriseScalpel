@@ -64,8 +64,9 @@ dotnet build
 
 ### Run Tests
 ```bash
-dotnet test
+dotnet test EnterpriseScalpel.sln
 ```
+The tests live in `tests/EnterpriseScalpel.Tests` (xUnit) and also run on every push and pull request (`.github/workflows/tests.yml`).
 
 ## 💻 Usage
 
@@ -116,6 +117,23 @@ Identify high-risk areas with frequent changes and high complexity:
 ```bash
 dotnet run hotspots
 ```
+
+#### 5. List Each Service's API Endpoints
+The first step of the API dependency map: the HTTP endpoints each repository (service) exposes, read from the C# source without building it.
+
+```bash
+dotnet run routes --repos https://github.com/org/orders-service,https://github.com/org/billing-service
+```
+
+Prints each service's endpoints (method, route, handler, file and line) and writes `scalpel-reports/api-endpoints.json`. Remote repositories are cloned shallowly (latest commit only).
+
+What is recognised:
+- **Controllers:** `[Route]`, `[HttpGet]`/`[HttpPost]`/…, `[AcceptVerbs]`, the `[controller]`, `[action]` and `[area]` tokens, `[ActionName]`, `[NonAction]`, absolute (`/` or `~/`) action routes, and routes and actions inherited from base controllers.
+- **Conventional routing:** `MapControllerRoute` and `MapDefaultControllerRoute` for controllers without route attributes.
+- **Minimal APIs:** `MapGet`/`MapPost`/`MapPut`/`MapDelete`/`MapPatch`, `MapMethods`, `Map`, `MapHealthChecks`, and `MapGroup` prefixes through variables, fluent calls (`.WithTags()`, `.RequireAuthorization()`, …) and extension methods called with a group.
+- **Route strings** can be literals, constants (`ApiRoutes.Orders`), concatenations, interpolations of constants or `nameof()`.
+
+What is not covered: gRPC, Razor Pages and SignalR hubs, and routes whose text comes from configuration, a database or other runtime values. Those are listed as **warnings** with file and line instead of being guessed. Files in test projects (`*.Tests`, `tests/`, …) and anything not tracked by git are skipped.
 
 ### Repository URL Formats
 
@@ -205,6 +223,27 @@ Response:
 }
 ```
 A target can be a file name, a path ending (matched on folder boundaries), `File.cs::Method`, or `::Method` for that method in any file (method matching is C# only). Up to 20 targets per request.
+
+#### Service endpoints (API dependency map, phase 1)
+```
+POST /api/routes
+Content-Type: application/json
+
+{ "repositories": ["https://github.com/org/orders-service", "https://github.com/org/billing-service"] }
+
+Response:
+{
+  "services": [
+    { "service": "orders-service",
+      "endpoints": [{ "service": "orders-service", "httpMethod": "GET", "route": "/api/orders/{id:int}",
+                      "normalizedRoute": "/api/orders/{}", "kind": "controller",
+                      "handler": "OrdersController.Get", "file": "src/Controllers/OrdersController.cs", "line": 24 }] }
+  ],
+  "warnings": [{ "service": "billing-service", "file": "Program.cs", "line": 40,
+                 "message": "Route pattern of MapGet could not be resolved: config[\"Route\"]" }]
+}
+```
+`httpMethod` is `ANY` when the endpoint accepts every verb. `normalizedRoute` is lower-case with parameters replaced by `{}` (catch-all `{**}`); later phases use it to match calls between services.
 
 Requirement IDs may contain letters, digits, `.`, `_` and `-` (for example `REQ-1234` or `PSW-1234`).
 Set `requirementPattern` (or `RequirementPattern` in `scalpel.config.json`) to match your IDs, e.g. `(?i)\bPSW-\d+\b`.
