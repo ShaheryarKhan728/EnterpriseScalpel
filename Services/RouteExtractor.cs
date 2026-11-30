@@ -43,30 +43,28 @@ namespace Scalpel.Enterprise
         private const string DefaultConventionalPattern = "{controller=Home}/{action=Index}/{id?}";
 
         private readonly string _service;
-        private readonly List<(SyntaxTree tree, string file)> _trees = new();
-        private readonly Dictionary<string, string> _constants = new(StringComparer.Ordinal);
-        private readonly Dictionary<string, List<ClassDeclarationSyntax>> _classes = new(StringComparer.Ordinal);
-        private readonly Dictionary<SyntaxTree, string> _fileOf = new();
+        private readonly SourceIndex _index;
         private readonly List<ApiEndpoint> _endpoints = new();
         private readonly List<RouteWarning> _warnings = new();
 
-        private RouteExtractor(string service, IEnumerable<(string relativePath, string code)> files)
+        private List<(SyntaxTree tree, string file)> _trees => _index.Trees;
+        private Dictionary<string, List<ClassDeclarationSyntax>> _classes => _index.Classes;
+
+        private RouteExtractor(string service, SourceIndex index)
         {
             _service = service;
-            foreach (var (path, code) in files)
-            {
-                var tree = CSharpSyntaxTree.ParseText(code, path: path);
-                var file = path.Replace('\\', '/');
-                _trees.Add((tree, file));
-                _fileOf[tree] = file;
-            }
+            _index = index;
         }
 
         /// <summary>Extracts endpoints from in-memory sources (relative path + code).</summary>
         public static (List<ApiEndpoint> endpoints, List<RouteWarning> warnings) Extract(
-            string service, IEnumerable<(string relativePath, string code)> files)
+            string service, IEnumerable<(string relativePath, string code)> files) =>
+            Extract(service, SourceIndex.FromSources(files));
+
+        /// <summary>Extracts endpoints from an already-built source index.</summary>
+        public static (List<ApiEndpoint> endpoints, List<RouteWarning> warnings) Extract(string service, SourceIndex index)
         {
-            var extractor = new RouteExtractor(service, files);
+            var extractor = new RouteExtractor(service, index);
             extractor.Run();
             return (extractor._endpoints, extractor._warnings);
         }
@@ -76,153 +74,20 @@ namespace Scalpel.Enterprise
         /// output and untracked folders are skipped; test projects are skipped too (their test hosts
         /// define routes that are not part of the service).
         /// </summary>
-        public static (List<ApiEndpoint> endpoints, List<RouteWarning> warnings) ExtractFromRepository(string service, string repositoryPath)
-        {
-            var files = ListSourceFiles(repositoryPath)
-                .Where(f => !IsTestPath(f))
-                .Select(f => (relativePath: f, code: SafeRead(Path.Combine(repositoryPath, f))))
-                .Where(f => f.code != null)
-                .Select(f => (f.relativePath, f.code!));
-            return Extract(service, files);
-        }
+        public static (List<ApiEndpoint> endpoints, List<RouteWarning> warnings) ExtractFromRepository(string service, string repositoryPath) =>
+            Extract(service, SourceIndex.FromRepository(repositoryPath));
 
-        internal static bool IsTestPath(string relativePath)
-        {
-            foreach (var segment in relativePath.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries).SkipLast(1))
-            {
-                var s = segment.ToLowerInvariant();
-                if (s is "test" or "tests" || s.EndsWith(".tests") || s.EndsWith(".test") ||
-                    s.EndsWith(".unittests") || s.EndsWith(".integrationtests") || s.EndsWith(".specs"))
-                    return true;
-            }
-            return false;
-        }
-
-        private static IEnumerable<string> ListSourceFiles(string repositoryPath)
-        {
-            var result = GitRunner.Run(new[] { "-c", "core.quotePath=false", "ls-files", "-z", "--", "*.cs" }, repositoryPath);
-            if (result.ExitCode == 0)
-            {
-                return result.Output.Split('\0', StringSplitOptions.RemoveEmptyEntries);
-            }
-
-            // Not a git repository: fall back to the file system, skipping build output.
-            return Directory.EnumerateFiles(repositoryPath, "*.cs", SearchOption.AllDirectories)
-                .Select(f => Path.GetRelativePath(repositoryPath, f).Replace('\\', '/'))
-                .Where(f => !f.Split('/').Any(s => s is "bin" or "obj" or ".git" or "node_modules"));
-        }
-
-        private static string? SafeRead(string path)
-        {
-            try { return File.ReadAllText(path); }
-            catch { return null; }
-        }
+        internal static bool IsTestPath(string relativePath) => SourceIndex.IsTestPath(relativePath);
 
         // ------------------------------------------------------------------ driver
 
         private void Run()
         {
-            IndexDeclarations();
             ExtractControllers();
             ExtractMinimalApis();
         }
 
-        private void IndexDeclarations()
-        {
-            var pendingConstants = new List<(string[] keys, ExpressionSyntax value)>();
-
-            foreach (var (tree, _) in _trees)
-            {
-                var root = tree.GetRoot();
-                foreach (var cls in root.DescendantNodes().OfType<ClassDeclarationSyntax>())
-                {
-                    var name = cls.Identifier.Text;
-                    if (!_classes.TryGetValue(name, out var list)) _classes[name] = list = new List<ClassDeclarationSyntax>();
-                    list.Add(cls);
-                }
-
-                foreach (var field in root.DescendantNodes().OfType<FieldDeclarationSyntax>())
-                {
-                    var isConstLike = field.Modifiers.Any(SyntaxKind.ConstKeyword) ||
-                                      (field.Modifiers.Any(SyntaxKind.StaticKeyword) && field.Modifiers.Any(SyntaxKind.ReadOnlyKeyword));
-                    if (!isConstLike) continue;
-
-                    var typeNames = field.Ancestors().OfType<TypeDeclarationSyntax>().Reverse().Select(t => t.Identifier.Text).ToList();
-                    foreach (var variable in field.Declaration.Variables)
-                    {
-                        if (variable.Initializer?.Value is not { } value) continue;
-                        var keys = new List<string> { variable.Identifier.Text };
-                        // Type.Name and Outer.Inner.Name
-                        for (var i = typeNames.Count - 1; i >= 0; i--)
-                        {
-                            keys.Add(string.Join(".", typeNames.Skip(i)) + "." + variable.Identifier.Text);
-                        }
-                        pendingConstants.Add((keys.ToArray(), value));
-                    }
-                }
-            }
-
-            // Constants may reference other constants; resolve in a few passes.
-            for (var pass = 0; pass < 4 && pendingConstants.Count > 0; pass++)
-            {
-                foreach (var item in pendingConstants.ToList())
-                {
-                    var value = TryResolveString(item.value);
-                    if (value == null) continue;
-                    foreach (var key in item.keys) _constants.TryAdd(key, value);
-                    pendingConstants.Remove(item);
-                }
-            }
-        }
-
-        // ------------------------------------------------------------------ string resolution
-
-        /// <summary>Resolves a compile-time string: literals, constants, concatenation, constant interpolation, nameof().</summary>
-        private string? TryResolveString(ExpressionSyntax? expression)
-        {
-            switch (expression)
-            {
-                case null:
-                    return null;
-                case LiteralExpressionSyntax literal when literal.IsKind(SyntaxKind.StringLiteralExpression):
-                    return literal.Token.ValueText;
-                case ParenthesizedExpressionSyntax paren:
-                    return TryResolveString(paren.Expression);
-                case BinaryExpressionSyntax binary when binary.IsKind(SyntaxKind.AddExpression):
-                    var left = TryResolveString(binary.Left);
-                    var right = TryResolveString(binary.Right);
-                    return left != null && right != null ? left + right : null;
-                case InterpolatedStringExpressionSyntax interpolated:
-                    var parts = new List<string>();
-                    foreach (var content in interpolated.Contents)
-                    {
-                        if (content is InterpolatedStringTextSyntax text) parts.Add(text.TextToken.ValueText);
-                        else if (content is InterpolationSyntax hole)
-                        {
-                            var holeValue = TryResolveString(hole.Expression);
-                            if (holeValue == null) return null;
-                            parts.Add(holeValue);
-                        }
-                    }
-                    return string.Concat(parts);
-                case InvocationExpressionSyntax invocation when invocation.Expression is IdentifierNameSyntax { Identifier.Text: "nameof" }
-                                                             && invocation.ArgumentList.Arguments.Count == 1:
-                    var target = invocation.ArgumentList.Arguments[0].Expression.ToString();
-                    return target.Substring(target.LastIndexOf('.') + 1);
-                case IdentifierNameSyntax identifier:
-                    return _constants.TryGetValue(identifier.Identifier.Text, out var c1) ? c1 : null;
-                case MemberAccessExpressionSyntax member:
-                    var full = member.ToString();
-                    if (_constants.TryGetValue(full, out var c2)) return c2;
-                    // Namespace-qualified access: try the trailing Type.Name
-                    var lastTwo = member.Expression is MemberAccessExpressionSyntax inner
-                        ? inner.Name.Identifier.Text + "." + member.Name.Identifier.Text
-                        : null;
-                    return lastTwo != null && _constants.TryGetValue(lastTwo, out var c3) ? c3 : null;
-                default:
-                    return null;
-            }
-        }
+        private string? TryResolveString(ExpressionSyntax? expression) => _index.TryResolveString(expression);
 
         // ------------------------------------------------------------------ attributes
 
@@ -596,15 +461,7 @@ namespace Scalpel.Enterprise
 
         // ------------------------------------------------------------------ minimal APIs
 
-        private static string? InvokedName(InvocationExpressionSyntax invocation) =>
-            invocation.Expression switch
-            {
-                MemberAccessExpressionSyntax m => m.Name.Identifier.Text,
-                IdentifierNameSyntax i => i.Identifier.Text,
-                GenericNameSyntax g => g.Identifier.Text,
-                MemberBindingExpressionSyntax b => b.Name.Identifier.Text,
-                _ => null
-            };
+        private static string? InvokedName(InvocationExpressionSyntax invocation) => SourceIndex.InvokedName(invocation);
 
         private void ExtractMinimalApis()
         {
@@ -834,7 +691,7 @@ namespace Scalpel.Enterprise
                 RouteTemplate.Normalize(route),
                 kind,
                 handler,
-                _fileOf.TryGetValue(node.SyntaxTree, out var file) ? file : node.SyntaxTree.FilePath,
+                _index.FileOf(node),
                 anchor.GetLocation().GetLineSpan().StartLinePosition.Line + 1);
 
             if (!_endpoints.Contains(endpoint)) _endpoints.Add(endpoint);
@@ -843,7 +700,7 @@ namespace Scalpel.Enterprise
         private void Warn(SyntaxNode node, string message) =>
             _warnings.Add(new RouteWarning(
                 _service,
-                _fileOf.TryGetValue(node.SyntaxTree, out var file) ? file : node.SyntaxTree.FilePath,
+                _index.FileOf(node),
                 node.GetLocation().GetLineSpan().StartLinePosition.Line + 1,
                 message));
 

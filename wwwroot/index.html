@@ -890,6 +890,98 @@
       padding: 0.75rem 1.1rem;
     }
 
+    /* Tabs: Endpoints | Outgoing calls */
+    .api-tabs {
+      display: flex;
+      gap: 0.25rem;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+      margin-bottom: 1rem;
+      overflow-x: auto;
+    }
+
+    .api-tab {
+      background: transparent;
+      box-shadow: none;
+      color: #94a3b8;
+      border-radius: 8px 8px 0 0;
+      border-bottom: 2px solid transparent;
+      padding: 0.6rem 1rem;
+      font-size: 0.9rem;
+      font-weight: 600;
+      width: auto;
+      white-space: nowrap;
+    }
+
+    .api-tab:hover {
+      background: rgba(148, 163, 184, 0.08);
+      box-shadow: none;
+      transform: none;
+      color: #e2e8f0;
+    }
+
+    .api-tab[aria-selected="true"] {
+      color: #e2e8f0;
+      border-bottom-color: var(--accent, #34d399);
+      background: rgba(52, 211, 153, 0.06);
+    }
+
+    .api-panel:focus-visible {
+      outline: 3px solid #67e8f9;
+      outline-offset: 4px;
+      border-radius: 8px;
+    }
+
+    .panel-intro {
+      font-size: 0.85rem;
+      color: #94a3b8;
+      margin-bottom: 1rem;
+    }
+
+    /* Outgoing calls */
+    .calls-table .route {
+      width: 30%;
+    }
+
+    .calls-table .target {
+      width: 32%;
+      overflow-wrap: anywhere;
+    }
+
+    .target-address {
+      font-family: 'Space Mono', ui-monospace, monospace;
+      font-size: 0.82rem;
+      color: #e2e8f0;
+    }
+
+    .unknown-value {
+      font-style: italic;
+      color: #94a3b8;
+    }
+
+    .call-note {
+      font-size: 0.75rem;
+      color: #94a3b8;
+      margin-top: 0.2rem;
+    }
+
+    .resolution {
+      /* always on its own line under the path, sized to its text */
+      display: block;
+      width: fit-content;
+      margin-top: 0.3rem;
+      font-family: 'Geist', sans-serif;
+      font-size: 0.7rem;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      padding: 0.1rem 0.45rem;
+      border-radius: 999px;
+      border: 1px solid currentColor;
+    }
+
+    .resolution-resolved { color: #34d399; }
+    .resolution-partial { color: #fbbf24; }
+    .resolution-unresolved { color: #f87171; }
+
     /* Phones: each endpoint becomes a stacked block */
     @media (max-width: 640px) {
       .endpoints-table thead {
@@ -909,11 +1001,14 @@
         border: none;
       }
 
-      .endpoints-table td.handler {
+      .endpoints-table td.handler,
+      .endpoints-table td.target {
         grid-column: 1 / -1;
       }
 
-      .endpoints-table .route {
+      .endpoints-table .route,
+      .calls-table .route,
+      .calls-table .target {
         width: auto;
       }
     }
@@ -1268,7 +1363,7 @@
         <li><a href="#howItWorks">How it works</a></li>
         <li><a href="#useCases">Use cases</a></li>
         <li><a href="#impactSection" class="accent-impact"><span class="nav-dot" aria-hidden="true"></span>Change impact</a></li>
-        <li><a href="#routesSection" class="accent-endpoints"><span class="nav-dot" aria-hidden="true"></span>Service endpoints</a></li>
+        <li><a href="#routesSection" class="accent-endpoints"><span class="nav-dot" aria-hidden="true"></span>API map</a></li>
         <li><a href="#demoSection" class="accent-report"><span class="nav-dot" aria-hidden="true"></span>Traceability report</a></li>
       </ul>
     </div>
@@ -1451,9 +1546,9 @@
 
     <!-- Service Endpoints (API dependency map, phase 1) -->
     <section class="card impact-section feature accent-endpoints" id="routesSection" aria-labelledby="routesTitle">
-      <p class="feature-eyebrow">Feature · Service endpoints</p>
-      <h2 id="routesTitle" class="impact-title">Which endpoints does each service expose?</h2>
-      <p class="impact-intro">Add the repositories of your services. Trace Matrix reads their C# source (controllers and minimal APIs) and lists every HTTP endpoint, service by service.</p>
+      <p class="feature-eyebrow">Feature · API map</p>
+      <h2 id="routesTitle" class="impact-title">Which endpoints does each service expose, and what does it call?</h2>
+      <p class="impact-intro">Add the repositories of your .NET services. Trace Matrix reads their C# source and lists every HTTP endpoint each service exposes (controllers and minimal APIs) and every HTTP call it makes to other services (HttpClient, typed and named clients, Refit).</p>
 
       <form id="routesForm">
         <div class="form-group">
@@ -1467,7 +1562,7 @@
 
         <div class="actions">
           <button id="routesSubmit" type="submit">
-            <span>Map endpoints</span>
+            <span>Map APIs</span>
           </button>
           <button id="routesSample" type="button" class="btn-sample">
             <span>Try it on the sample repo</span>

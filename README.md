@@ -127,7 +127,29 @@ dotnet run routes --repos https://github.com/org/orders-service,https://github.c
 
 Prints each service's endpoints (method, route, handler, file and line) and writes `scalpel-reports/api-endpoints.json`. Remote repositories are cloned shallowly (latest commit only).
 
-The same view is available in the web UI under **"Which endpoints does each service expose?"**: one collapsible section per service, a filter by route, method or handler, a list of routes that could not be resolved, and a JSON download.
+The same view is available in the web UI in the **API map** section (Endpoints tab): one collapsible section per service, a filter, a list of routes that could not be resolved, and a JSON download.
+
+#### 6. List the HTTP Calls Each Service Makes
+The second step of the API dependency map: the outgoing HTTP calls each service makes, with their target.
+
+```bash
+dotnet run calls --repos https://github.com/org/web-app,https://github.com/org/orders-service
+```
+
+Writes `scalpel-reports/api-calls.json` (endpoints and calls for every service). In the web UI this is the **Outgoing calls** tab of the API map.
+
+What is recognised:
+- **HttpClient:** `GetAsync`/`PostAsync`/`PutAsync`/`PatchAsync`/`DeleteAsync`, the JSON helpers (`GetFromJsonAsync`, `PostAsJsonAsync`, …), `GetStringAsync`/`GetStreamAsync`/`GetByteArrayAsync`, and `SendAsync` with an `HttpRequestMessage`.
+- **Where the client points:** typed clients (`AddHttpClient<OrdersClient>(c => c.BaseAddress = ...)`), named clients (`CreateClient("orders")`), `new HttpClient { BaseAddress = ... }`, absolute URLs, and .NET Aspire service names (`https+http://catalog-api`). Base addresses read from configuration (`config["Services:Orders"]`, `GetSection(...)`, `GetValue(...)`) are looked up in the repository's `appsettings*.json`. When the same client is registered in several projects, the registration in the caller's project (or the one that imports its namespace) is used.
+- **Refit:** interfaces with `[Get]`, `[Post]`, … registered with `AddRefitClient<T>()` or `RestService.For<T>(...)`.
+- **URLs** built from literals, constants, interpolation, `+`, `string.Format`, `new Uri(...)` and small helper methods in the same repository. Query strings are removed.
+
+Each call is labelled:
+- **resolved:** the path and the target service are both known;
+- **partial** ("Target unknown"): the path is known but not which service it goes to;
+- **unresolved:** the URL is only known at runtime, for example a wrapper whose path is a parameter, or a URL stored in a database. These calls are still listed with file and line.
+
+Not covered yet: gRPC, message queues, and URLs that come from a database or other runtime data.
 
 What is recognised:
 - **Controllers:** `[Route]`, `[HttpGet]`/`[HttpPost]`/…, `[AcceptVerbs]`, the `[controller]`, `[action]` and `[area]` tokens, `[ActionName]`, `[NonAction]`, absolute (`/` or `~/`) action routes, and routes and actions inherited from base controllers.
@@ -225,6 +247,15 @@ Response:
 }
 ```
 A target can be a file name, a path ending (matched on folder boundaries), `File.cs::Method`, or `::Method` for that method in any file (method matching is C# only). Up to 20 targets per request.
+
+#### API map: endpoints and outgoing calls
+```
+POST /api/api-map
+Content-Type: application/json
+
+{ "repositories": ["https://github.com/org/web-app", "https://github.com/org/orders-service"] }
+```
+Returns, for each service, both its `endpoints` (as in `/api/routes`) and its `calls`: `httpMethod`, `path`, `normalizedPath`, `baseAddress`, `targetHost`, `baseAddressSource`, `kind` (httpclient or refit), `client`, `caller`, `file`, `line`, `resolution` (resolved, partial or unresolved) and `note`. Each repository is cloned once.
 
 #### Service endpoints (API dependency map, phase 1)
 ```

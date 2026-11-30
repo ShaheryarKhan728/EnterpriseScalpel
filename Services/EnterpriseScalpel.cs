@@ -109,6 +109,19 @@ namespace Scalpel.Enterprise
                     if (routeRepos.Count == 0) routeRepos.Add(Directory.GetCurrentDirectory());
                     PrintAndExportRoutes(MapRepositoryRoutes(routeRepos, fromApi: false));
                     break;
+                case "calls":
+                    var callRepos = new List<string>();
+                    for (int i = 1; i < args.Length; i++)
+                    {
+                        if (args[i] == "--repos" && i + 1 < args.Length)
+                        {
+                            callRepos.AddRange(args[i + 1].Split(',').Select(r => r.Trim()).Where(r => r.Length > 0));
+                            i++;
+                        }
+                    }
+                    if (callRepos.Count == 0) callRepos.Add(Directory.GetCurrentDirectory());
+                    PrintAndExportCalls(MapRepositoryApis(callRepos, fromApi: false));
+                    break;
                 default:
                     ShowHelp();
                     break;
@@ -212,6 +225,27 @@ namespace Scalpel.Enterprise
             return results;
         }
 
+        private void PrintAndExportCalls(ApiMapResult result)
+        {
+            foreach (var service in result.Services)
+            {
+                Console.WriteLine($"\n📡 {service.Service}: {service.Calls.Count} outgoing call(s)");
+                foreach (var c in service.Calls)
+                {
+                    var target = c.BaseAddress ?? "(target unknown)";
+                    var callPath = c.Path ?? "(URL unresolved)";
+                    Console.WriteLine($"   {c.HttpMethod,-7} {callPath,-40} -> {target,-32} {c.Resolution,-10} {c.Caller}  ({c.File}:{c.Line})");
+                    if (c.Note != null) Console.WriteLine($"           {c.Note}");
+                }
+            }
+
+            var outputDir = Path.GetFullPath(_config.OutputDirectory);
+            Directory.CreateDirectory(outputDir);
+            var path = Path.Combine(outputDir, "api-calls.json");
+            File.WriteAllText(path, JsonSerializer.Serialize(result, new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true }));
+            _logger.Success($"Endpoints and calls exported to: {path}");
+        }
+
         private void PrintAndExportRoutes(RouteMapResult result)
         {
             foreach (var service in result.Services)
@@ -279,7 +313,17 @@ namespace Scalpel.Enterprise
         /// </summary>
         public RouteMapResult MapRepositoryRoutes(IEnumerable<string> repositories, bool fromApi)
         {
-            var services = new List<ServiceEndpoints>();
+            var map = MapRepositoryApis(repositories, fromApi);
+            return new RouteMapResult(map.Services.Select(s => new ServiceEndpoints(s.Service, s.Endpoints)).ToList(), map.Warnings);
+        }
+
+        /// <summary>
+        /// API dependency map, phases 1 and 2: for each repository (service), the HTTP endpoints it
+        /// exposes and the HTTP calls it makes. Each repository is read once (shallow clone for URLs).
+        /// </summary>
+        public ApiMapResult MapRepositoryApis(IEnumerable<string> repositories, bool fromApi)
+        {
+            var services = new List<ServiceApiMap>();
             var warnings = new List<RouteWarning>();
             var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -288,7 +332,7 @@ namespace Scalpel.Enterprise
                 string? tempDir = null;
                 try
                 {
-                    _logger.Info($"Mapping routes: {RedactRepository(repo)}");
+                    _logger.Info($"Mapping APIs: {RedactRepository(repo)}");
                     string workDir;
                     string display;
 
@@ -311,13 +355,19 @@ namespace Scalpel.Enterprise
                     var name = baseName;
                     for (var n = 2; !usedNames.Add(name); n++) name = $"{baseName}-{n}";
 
-                    var (endpoints, routeWarnings) = RouteExtractor.ExtractFromRepository(name, workDir);
-                    services.Add(new ServiceEndpoints(name, endpoints
-                        .OrderBy(e => e.Route, StringComparer.OrdinalIgnoreCase)
-                        .ThenBy(e => e.HttpMethod, StringComparer.Ordinal)
-                        .ToList()));
+                    var index = SourceIndex.FromRepository(workDir);
+                    var (endpoints, routeWarnings) = RouteExtractor.Extract(name, index);
+                    var calls = HttpCallExtractor.Extract(name, index);
+
+                    services.Add(new ServiceApiMap(
+                        name,
+                        endpoints.OrderBy(e => e.Route, StringComparer.OrdinalIgnoreCase).ThenBy(e => e.HttpMethod, StringComparer.Ordinal).ToList(),
+                        calls.OrderBy(c => c.Resolution == CallResolution.Resolved ? 0 : c.Resolution == CallResolution.Partial ? 1 : 2)
+                             .ThenBy(c => c.Path ?? "", StringComparer.OrdinalIgnoreCase)
+                             .ThenBy(c => c.HttpMethod, StringComparer.Ordinal)
+                             .ToList()));
                     warnings.AddRange(routeWarnings);
-                    _logger.Info($"[ROUTES] {name}: {endpoints.Count} endpoint(s), {routeWarnings.Count} warning(s)");
+                    _logger.Info($"[API MAP] {name}: {endpoints.Count} endpoint(s), {calls.Count} outgoing call(s), {routeWarnings.Count} warning(s)");
                 }
                 finally
                 {
@@ -325,7 +375,7 @@ namespace Scalpel.Enterprise
                 }
             }
 
-            return new RouteMapResult(services, warnings);
+            return new ApiMapResult(services, warnings);
         }
 
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, AnalysisResult> _sampleAnalysisCache = new();
@@ -1382,6 +1432,64 @@ namespace Scalpel.Enterprise
                 }
             });
 
+            // API dependency map, phases 1 + 2: endpoints each service exposes and the HTTP calls it makes.
+            app.MapPost("/api/api-map", async (HttpContext ctx) =>
+            {
+                var rejection = WebRequestGuard.Check(ctx.Request, loopbackOnly);
+                if (rejection != null)
+                {
+                    ctx.Response.StatusCode = rejection.Value.status;
+                    await ctx.Response.WriteAsync(rejection.Value.reason);
+                    return;
+                }
+
+                GenerateRequest? request;
+                try
+                {
+                    request = await JsonSerializer.DeserializeAsync<GenerateRequest>(ctx.Request.Body);
+                }
+                catch (JsonException)
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    await ctx.Response.WriteAsync("Request body is not valid JSON");
+                    return;
+                }
+                request ??= new GenerateRequest();
+
+                var validationError = ValidateApiRequest(request);
+                if (validationError != null)
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    await ctx.Response.WriteAsync(validationError);
+                    return;
+                }
+
+                if (!await _apiConcurrency.WaitAsync(TimeSpan.Zero))
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                    await ctx.Response.WriteAsync("The server is busy with other reports. Please try again shortly.");
+                    return;
+                }
+
+                try
+                {
+                    var repos = request.Repositories!.Select(r => r.Trim()).ToList();
+                    var result = await Task.Run(() => MapRepositoryApis(repos, fromApi: true));
+                    ctx.Response.ContentType = "application/json";
+                    await ctx.Response.WriteAsync(JsonSerializer.Serialize(result, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error($"API map error: {ex.Message}");
+                    ctx.Response.StatusCode = 500;
+                    await ctx.Response.WriteAsync("Server error");
+                }
+                finally
+                {
+                    _apiConcurrency.Release();
+                }
+            });
+
             app.MapGet("/api/health", () => Results.Json(new { status = "ok" }));
 
             // Determine port: Priority: PORT env var > ASPNETCORE_URLS > default 5001
@@ -2227,6 +2335,9 @@ COMMANDS:
   routes [--repos ...]       List the HTTP endpoints each repository (service)
                              exposes (controllers + minimal APIs); writes
                              scalpel-reports/api-endpoints.json
+  calls [--repos ...]        List the HTTP calls each service makes (HttpClient,
+                             typed/named clients, Refit) with their target;
+                             writes scalpel-reports/api-calls.json
 
 ANALYSIS OPTIONS:
   --repos <repo1,repo2,...>  Specify multiple repository URLs or paths

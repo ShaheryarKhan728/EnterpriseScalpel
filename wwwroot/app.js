@@ -187,13 +187,33 @@ document.getElementById('impactSample').addEventListener('click', () => {
 });
 
 // ---------------------------------------------------------------------------
-// "Which endpoints does each service expose?" (API dependency map, phase 1)
+// API map: endpoints each service exposes (phase 1) and the HTTP calls it makes (phase 2)
 // ---------------------------------------------------------------------------
 const routesForm = document.getElementById('routesForm');
 const routesResults = document.getElementById('routesResults');
 let lastRoutesResult = null;
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+const RESOLUTION_LABELS = {
+  resolved: 'Resolved',
+  partial: 'Target unknown',
+  unresolved: 'Unresolved'
+};
+
+function tableWithHeader(className, headers) {
+  const table = el('table', className);
+  const head = el('thead');
+  const headRow = el('tr');
+  headers.forEach(h => {
+    const th = el('th', null, h);
+    th.scope = 'col';
+    headRow.appendChild(th);
+  });
+  head.appendChild(headRow);
+  table.appendChild(head);
+  return table;
+}
 
 function endpointRow(e) {
   const row = el('tr');
@@ -214,45 +234,96 @@ function endpointRow(e) {
   return row;
 }
 
-function serviceGroup(service) {
+function callRow(c) {
+  const row = el('tr');
+  row.dataset.search = `${c.httpMethod} ${c.path || ''} ${c.baseAddress || ''} ${c.client} ${c.caller} ${c.file} ${c.resolution}`.toLowerCase();
+
+  const methodCell = el('td');
+  methodCell.appendChild(el('span', `method-pill method-${c.httpMethod}`, c.httpMethod));
+  row.appendChild(methodCell);
+
+  const pathCell = el('td', 'route');
+  if (c.path) {
+    pathCell.textContent = c.path;
+  } else {
+    pathCell.appendChild(el('span', 'unknown-value', 'URL not known'));
+  }
+  pathCell.appendChild(el('div', `resolution resolution-${c.resolution}`, RESOLUTION_LABELS[c.resolution] || c.resolution));
+  row.appendChild(pathCell);
+
+  // Target: base address, plus where it came from (or why it is unknown)
+  const targetCell = el('td', 'target');
+  if (c.baseAddress) {
+    targetCell.appendChild(el('div', 'target-address', c.baseAddress));
+  } else {
+    targetCell.appendChild(el('div', 'unknown-value', 'Target unknown'));
+  }
+  // The heading already says the target is unknown, so drop the 'unknown:' prefix from the reason
+  const reason = c.baseAddressSource.replace(/^unknown:\s*/i, '');
+  targetCell.appendChild(el('div', 'source', reason.charAt(0).toUpperCase() + reason.slice(1)));
+  if (c.note) targetCell.appendChild(el('div', 'call-note', c.note));
+  row.appendChild(targetCell);
+
+  const callerCell = el('td', 'handler');
+  const caller = el('div', null, c.caller + ' ');
+  caller.appendChild(el('span', 'kind-tag', `(${c.kind === 'refit' ? 'Refit' : c.client})`));
+  callerCell.appendChild(caller);
+  callerCell.appendChild(el('div', 'source', `${c.file}:${c.line}`));
+  row.appendChild(callerCell);
+  return row;
+}
+
+function callStats(calls) {
+  const count = r => calls.filter(c => c.resolution === r).length;
+  const parts = [plural(calls.length, 'call')];
+  const resolved = count('resolved'), partial = count('partial'), unresolved = count('unresolved');
+  if (calls.length > 0) parts.push(`${resolved} resolved`);
+  if (partial > 0) parts.push(`${partial} target unknown`);
+  if (unresolved > 0) parts.push(`${unresolved} unresolved`);
+  return parts.join(' · ');
+}
+
+/** One collapsible section per service, for either endpoints or calls. */
+function serviceGroup(service, kind) {
+  const items = kind === 'calls' ? service.calls : service.endpoints;
+  const noun = kind === 'calls' ? 'call' : 'endpoint';
+
   const details = el('details', 'service-group');
   details.open = true;
+  details.dataset.noun = noun;
   const summary = el('summary');
   summary.appendChild(el('span', 'service-name', service.service));
-  const stats = el('span', 'service-stats', plural(service.endpoints.length, 'endpoint'));
+  const stats = el('span', 'service-stats', kind === 'calls' ? callStats(items) : plural(items.length, 'endpoint'));
+  stats.dataset.full = stats.textContent;
   summary.appendChild(stats);
   details.appendChild(summary);
 
-  if (service.endpoints.length === 0) {
-    details.appendChild(el('p', 'routes-empty', 'No HTTP endpoints found in this repository.'));
+  if (items.length === 0) {
+    details.appendChild(el('p', 'routes-empty', kind === 'calls'
+      ? 'No outgoing HTTP calls found in this repository.'
+      : 'No HTTP endpoints found in this repository.'));
     return details;
   }
 
-  const table = el('table', 'endpoints-table');
-  const head = el('thead');
-  const headRow = el('tr');
-  ['Method', 'Route', 'Handler / source'].forEach(h => {
-    const th = el('th', null, h);
-    th.scope = 'col';
-    headRow.appendChild(th);
-  });
-  head.appendChild(headRow);
-  table.appendChild(head);
-
+  const table = kind === 'calls'
+    ? tableWithHeader('endpoints-table calls-table', ['Method', 'Path', 'Target', 'Caller / source'])
+    : tableWithHeader('endpoints-table', ['Method', 'Route', 'Handler / source']);
   const body = el('tbody');
-  service.endpoints.forEach(e => body.appendChild(endpointRow(e)));
+  items.forEach(item => body.appendChild(kind === 'calls' ? callRow(item) : endpointRow(item)));
   table.appendChild(body);
   details.appendChild(table);
-  details.appendChild(el('p', 'routes-empty no-match', 'No endpoints match the filter.'));
-  details.querySelector('.no-match').hidden = true;
+
+  const note = el('p', 'routes-empty no-match', `No ${noun}s match the filter.`);
+  note.hidden = true;
+  details.appendChild(note);
   return details;
 }
 
-// Filters rows in every service; services with no visible rows show a short note.
+// Filters the rows of the visible tab; services with no visible rows show a short note.
 function applyRoutesFilter(text) {
   const q = text.trim().toLowerCase();
   let visible = 0;
-  routesResults.querySelectorAll('details.service-group').forEach(group => {
+  routesResults.querySelectorAll('.api-panel:not([hidden]) details.service-group').forEach(group => {
     const rows = group.querySelectorAll('tbody tr');
     let groupVisible = 0;
     rows.forEach(row => {
@@ -265,20 +336,91 @@ function applyRoutesFilter(text) {
     if (note) note.hidden = rows.length === 0 || groupVisible > 0;
     const stats = group.querySelector('.service-stats');
     if (stats && rows.length > 0) {
-      stats.textContent = q === '' ? plural(rows.length, 'endpoint') : `${groupVisible} of ${plural(rows.length, 'endpoint')}`;
+      stats.textContent = q === '' ? stats.dataset.full : `${groupVisible} of ${plural(rows.length, group.dataset.noun)}`;
     }
   });
   const counter = document.getElementById('routesFilterCount');
   if (counter) counter.textContent = q === '' ? '' : `${visible} shown`;
 }
 
-function renderRoutes(data) {
+function routeWarningsBox(warnings) {
+  const box = el('div', 'routes-warnings');
+  box.appendChild(el('h3', null, `Could not be resolved (${warnings.length})`));
+  box.appendChild(el('p', null, 'These look like endpoints, but their route comes from a value that is only known at runtime (configuration, a database, …). Check them by hand.'));
+  const list = el('ul');
+  warnings.forEach(w => {
+    const item = el('li');
+    item.appendChild(el('code', null, `${w.service} · ${w.file}:${w.line}`));
+    item.appendChild(document.createTextNode(' ' + w.message));
+    list.appendChild(item);
+  });
+  box.appendChild(list);
+  return box;
+}
+
+/** Accessible tabs: arrow keys move between tabs, only the selected tab is in the Tab order. */
+function buildTabs(definitions, onChange) {
+  const tablist = el('div', 'api-tabs');
+  tablist.setAttribute('role', 'tablist');
+  tablist.setAttribute('aria-label', 'API map views');
+  const tabs = [];
+  const panels = [];
+
+  definitions.forEach((def, i) => {
+    const tab = el('button', 'api-tab', def.label);
+    tab.type = 'button';
+    tab.id = `apiTab-${def.id}`;
+    tab.setAttribute('role', 'tab');
+    tab.setAttribute('aria-controls', `apiPanel-${def.id}`);
+    tablist.appendChild(tab);
+    tabs.push(tab);
+
+    const panel = el('div', 'api-panel');
+    panel.id = `apiPanel-${def.id}`;
+    panel.setAttribute('role', 'tabpanel');
+    panel.setAttribute('aria-labelledby', tab.id);
+    panel.tabIndex = 0;
+    def.render(panel);
+    panels.push(panel);
+  });
+
+  function select(index, focus) {
+    tabs.forEach((t, i) => {
+      const selected = i === index;
+      t.setAttribute('aria-selected', selected ? 'true' : 'false');
+      t.tabIndex = selected ? 0 : -1;
+      panels[i].hidden = !selected;
+    });
+    if (focus) tabs[index].focus();
+    onChange();
+  }
+
+  tabs.forEach((tab, i) => {
+    tab.addEventListener('click', () => select(i, false));
+    tab.addEventListener('keydown', e => {
+      const last = tabs.length - 1;
+      const next = e.key === 'ArrowRight' ? (i === last ? 0 : i + 1)
+        : e.key === 'ArrowLeft' ? (i === 0 ? last : i - 1)
+        : e.key === 'Home' ? 0 : e.key === 'End' ? last : -1;
+      if (next >= 0) {
+        e.preventDefault();
+        select(next, true);
+      }
+    });
+  });
+
+  select(0, false);
+  return { tablist, panels };
+}
+
+function renderApiMap(data) {
   lastRoutesResult = data;
   routesResults.replaceChildren();
 
-  const total = data.services.reduce((n, s) => n + s.endpoints.length, 0);
+  const endpointCount = data.services.reduce((n, s) => n + s.endpoints.length, 0);
+  const callCount = data.services.reduce((n, s) => n + s.calls.length, 0);
   routesResults.appendChild(el('p', 'routes-summary',
-    `${plural(total, 'endpoint')} across ${plural(data.services.length, 'service')}` +
+    `${plural(endpointCount, 'endpoint')} and ${plural(callCount, 'outgoing call')} across ${plural(data.services.length, 'service')}` +
     (data.warnings.length ? ` · ${plural(data.warnings.length, 'route')} could not be resolved` : '')));
 
   if (data.services.length === 0) {
@@ -287,55 +429,61 @@ function renderRoutes(data) {
   }
 
   const toolbar = el('div', 'routes-toolbar');
-  const label = el('label', 'visually-hidden', 'Filter endpoints');
+  const label = el('label', 'visually-hidden', 'Filter');
   label.htmlFor = 'routesFilter';
   const filter = el('input');
   filter.type = 'search';
   filter.id = 'routesFilter';
-  filter.placeholder = 'Filter by route, method or handler…';
+  filter.placeholder = 'Filter by path, method, handler or caller…';
   filter.addEventListener('input', () => applyRoutesFilter(filter.value));
   const counter = el('span', 'service-stats');
   counter.id = 'routesFilterCount';
   counter.setAttribute('aria-live', 'polite');
 
+  const visibleGroups = () => routesResults.querySelectorAll('.api-panel:not([hidden]) details.service-group');
   const expand = el('button', 'btn-small', 'Expand all');
   expand.type = 'button';
-  expand.addEventListener('click', () => routesResults.querySelectorAll('details.service-group').forEach(d => { d.open = true; }));
+  expand.addEventListener('click', () => visibleGroups().forEach(d => { d.open = true; }));
   const collapse = el('button', 'btn-small', 'Collapse all');
   collapse.type = 'button';
-  collapse.addEventListener('click', () => routesResults.querySelectorAll('details.service-group').forEach(d => { d.open = false; }));
+  collapse.addEventListener('click', () => visibleGroups().forEach(d => { d.open = false; }));
   const download = el('button', 'btn-small', 'Download JSON');
   download.type = 'button';
   download.addEventListener('click', () => {
-    downloadBlob(new Blob([JSON.stringify(lastRoutesResult, null, 2)], { type: 'application/json' }), 'api-endpoints.json');
+    downloadBlob(new Blob([JSON.stringify(lastRoutesResult, null, 2)], { type: 'application/json' }), 'api-map.json');
   });
 
+  const { tablist, panels } = buildTabs([
+    {
+      id: 'endpoints',
+      label: `Endpoints (${endpointCount})`,
+      render: panel => {
+        data.services.forEach(s => panel.appendChild(serviceGroup(s, 'endpoints')));
+        if (data.warnings.length > 0) panel.appendChild(routeWarningsBox(data.warnings));
+      }
+    },
+    {
+      id: 'calls',
+      label: `Outgoing calls (${callCount})`,
+      render: panel => {
+        panel.appendChild(el('p', 'panel-intro',
+          'HTTP calls made with HttpClient, typed and named clients, and Refit. "Target unknown" means the path is known but not which service it goes to; "Unresolved" means the URL is only known at runtime.'));
+        data.services.forEach(s => panel.appendChild(serviceGroup(s, 'calls')));
+      }
+    }
+  ], () => applyRoutesFilter(filter.value));
+
   [label, filter, counter, expand, collapse, download].forEach(n => toolbar.appendChild(n));
+  routesResults.appendChild(tablist);
   routesResults.appendChild(toolbar);
-
-  data.services.forEach(s => routesResults.appendChild(serviceGroup(s)));
-
-  if (data.warnings.length > 0) {
-    const box = el('div', 'routes-warnings');
-    box.appendChild(el('h3', null, `Could not be resolved (${data.warnings.length})`));
-    box.appendChild(el('p', null, 'These look like endpoints, but their route comes from a value that is only known at runtime (configuration, a database, …). Check them by hand.'));
-    const list = el('ul');
-    data.warnings.forEach(w => {
-      const item = el('li');
-      item.appendChild(el('code', null, `${w.service} · ${w.file}:${w.line}`));
-      item.appendChild(document.createTextNode(' ' + w.message));
-      list.appendChild(item);
-    });
-    box.appendChild(list);
-    routesResults.appendChild(box);
-  }
+  panels.forEach(p => routesResults.appendChild(p));
 }
 
 async function runRoutes(repositories) {
-  setBusy(true, 'Mapping endpoints...', 'Reading controllers and minimal APIs');
+  setBusy(true, 'Mapping APIs...', 'Reading endpoints and outgoing HTTP calls');
   routesResults.replaceChildren(el('p', 'impact-detail', 'Reading service source code…'));
   try {
-    const res = await fetch('/api/routes', {
+    const res = await fetch('/api/api-map', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ repositories })
@@ -345,7 +493,7 @@ async function runRoutes(repositories) {
       routesResults.replaceChildren(el('p', 'impact-error', 'Error: ' + text.substring(0, 200)));
       return;
     }
-    renderRoutes(await res.json());
+    renderApiMap(await res.json());
   } catch (err) {
     routesResults.replaceChildren(el('p', 'impact-error', 'Error: ' + err.message));
   } finally {
@@ -389,7 +537,7 @@ form.addEventListener('submit', e => {
   const sections = links
     .map(a => document.querySelector(a.getAttribute('href')))
     .filter(Boolean);
-  if (!('IntersectionObserver' in window) || sections.length === 0) return;
+  if (sections.length === 0) return;
 
   function setCurrent(id) {
     links.forEach(a => {
@@ -411,14 +559,29 @@ form.addEventListener('submit', e => {
     });
   }
 
-  const visible = new Map();
-  const observer = new IntersectionObserver(entries => {
-    entries.forEach(entry => visible.set(entry.target.id, entry.isIntersecting ? entry.intersectionRatio : 0));
-    // The topmost section that is meaningfully on screen wins
-    const current = sections.find(s => (visible.get(s.id) || 0) > 0);
+  // The current section is the last one whose top has passed a reading line about a third of the way
+  // down the screen (below the sticky menu). Near the bottom of the page, the last section wins.
+  const nav = document.querySelector('.site-nav');
+  let ticking = false;
+  function update() {
+    ticking = false;
+    const line = (nav ? nav.getBoundingClientRect().bottom : 0) + window.innerHeight * 0.3;
+    const atBottom = Math.ceil(window.scrollY + window.innerHeight) >= document.documentElement.scrollHeight - 2;
+    let current = null;
+    sections.forEach(section => { if (section.getBoundingClientRect().top <= line) current = section; });
+    if (atBottom && sections.length > 0 && sections[sections.length - 1].getBoundingClientRect().top < window.innerHeight) {
+      current = sections[sections.length - 1];
+    }
     if (current) setCurrent(current.id);
     else links.forEach(a => a.removeAttribute('aria-current'));
-  }, { rootMargin: '-72px 0px -45% 0px', threshold: [0, 0.01] });
-
-  sections.forEach(s => observer.observe(s));
+  }
+  function schedule() {
+    if (!ticking) {
+      ticking = true;
+      requestAnimationFrame(update);
+    }
+  }
+  window.addEventListener('scroll', schedule, { passive: true });
+  window.addEventListener('resize', schedule);
+  update();
 })();
