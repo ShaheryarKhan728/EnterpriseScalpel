@@ -21,6 +21,22 @@ namespace Scalpel.Enterprise
         private readonly ILogger _logger;
         private readonly ReportService _reportService;
 
+        /// <summary>
+        /// Everything an analysis needs, passed explicitly so concurrent analyses never share
+        /// process-wide state (current directory, configured pattern).
+        /// </summary>
+        private sealed record RepoContext(string Path, Regex Pattern);
+
+        private RepoContext CurrentDirectoryContext() => new(Directory.GetCurrentDirectory(), CreateConfiguredPattern());
+
+        /// <summary>Compiles the configured RequirementPattern (with a match timeout) or fails with a clear message.</summary>
+        private Regex CreateConfiguredPattern()
+        {
+            if (InputValidator.TryCreatePattern(_config.RequirementPattern, out var regex, out var error))
+                return regex!;
+            throw new InvalidOperationException($"RequirementPattern in scalpel.config.json is invalid. {error}");
+        }
+
         public EnterpriseScalpel(Configuration config, ILogger logger)
         {
             _config = config;
@@ -86,59 +102,7 @@ namespace Scalpel.Enterprise
             }
         }
 
-        public void RunFullAnalysis()
-        {
-            _logger.Info("Starting comprehensive analysis...");
-
-            var commitToReqs = BuildCommitToRequirementsMap();
-            var allCommitFiles = GetAllCommitFiles(commitToReqs.Keys);
-            var fileToReqs = BuildFileToRequirementsMap(commitToReqs, allCommitFiles);
-            var methodToReqs = BuildMethodToRequirementsMap(commitToReqs, allCommitFiles);
-
-            var analysis = new AnalysisResult
-            {
-                CommitToRequirements = commitToReqs,
-                FileToRequirements = fileToReqs,
-                MethodToRequirements = methodToReqs,
-                AnalysisDate = DateTime.Now,
-                RepositoryPath = Directory.GetCurrentDirectory()
-            };
-
-            DisplayAnalysis(analysis);
-            ExportResults(analysis);
-        }
-
-        private void AnalyzeRequirement(string requirementId)
-        {
-            requirementId ??= _config.DefaultRequirementId;
-
-            _logger.Info($"Analyzing requirement: {requirementId}");
-
-            var commits = GetCommitsForRequirement(requirementId);
-            if (commits.Count == 0)
-            {
-                _logger.Warning($"No commits found for {requirementId}");
-                return;
-            }
-
-            var files = GetAffectedFiles(commits);
-            var methods = GetAffectedMethods(commits);
-            var dependencies = AnalyzeDependencies(files);
-
-            var impact = new RequirementImpact
-            {
-                RequirementId = requirementId,
-                CommitCount = commits.Count,
-                AffectedFiles = files,
-                AffectedMethods = methods,
-                Dependencies = dependencies,
-                RiskScore = CalculateRiskScore(files, methods, dependencies)
-            };
-
-            DisplayRequirementImpact(impact);
-        }
-
-        private void AnalyzeWithRepositories(List<string> repositories, string requirementId)
+        private void AnalyzeWithRepositories(List<string> repositories, string? requirementId)
         {
             _logger.Info($"Analyzing {(repositories.Count > 0 ? repositories.Count + " repositories" : "current repository")}...");
 
@@ -147,69 +111,231 @@ namespace Scalpel.Enterprise
                 repositories.Add(Directory.GetCurrentDirectory());
             }
 
-            var allAnalysisResults = new List<AnalysisResult>();
-            var originalDirectory = Directory.GetCurrentDirectory();
+            var allAnalysisResults = AnalyzeRepositoryList(repositories, requirementId, CreateConfiguredPattern(), fromApi: false);
 
-
-            try
+            if (allAnalysisResults.Count > 0)
             {
-                foreach (var repo in repositories)
-                {
-                    _logger.Info($"Processing repository: {repo}");
+                var mergedAnalysis = MergeAnalysisResults(allAnalysisResults);
+                DisplayAnalysis(mergedAnalysis);
+                ExportResults(mergedAnalysis);
+            }
+            else
+            {
+                _logger.Warning("No analysis results to display");
+            }
+        }
 
-                    if (IsRepositoryUrl(repo))
+        /// <summary>
+        /// Analyzes each repository, cloning remote URLs into a temp directory that is always deleted afterwards.
+        /// API callers (<paramref name="fromApi"/>) may only use https:// URLs unless SCALPEL_ALLOW_LOCAL_REPOS=true.
+        /// </summary>
+        private List<AnalysisResult> AnalyzeRepositoryList(IEnumerable<string> repositories, string? requirementId, Regex pattern, bool fromApi)
+        {
+            var results = new List<AnalysisResult>();
+
+            foreach (var repo in repositories)
+            {
+                string? tempDir = null;
+                try
+                {
+                    _logger.Info($"Processing repository: {RedactRepository(repo)}");
+                    string workDir;
+                    string display;
+
+                    var sampleDir = IsSampleRepository(repo) ? EnsureSampleClone() : null;
+                    if (sampleDir != null)
+                    {
+                        // Persistent clone: never deleted, refreshed periodically. Results are cached per
+                        // (current refs, pattern, requirement), so new commits invalidate them automatically.
+                        var cacheKey = $"{SampleRefsFingerprint(sampleDir)}|{pattern}|{requirementId}";
+                        if (!_sampleAnalysisCache.TryGetValue(cacheKey, out var cached))
+                        {
+                            var sampleCtx = new RepoContext(sampleDir, pattern);
+                            cached = string.IsNullOrEmpty(requirementId)
+                                ? PerformCompleteAnalysis(sampleCtx)
+                                : AnalyzeRequirementInRepository(sampleCtx, requirementId);
+                            if (cached != null)
+                            {
+                                cached.RepositoryPath = RedactRepository(_config.SampleRepository!);
+                                if (_sampleAnalysisCache.Count >= 50) _sampleAnalysisCache.Clear();
+                                _sampleAnalysisCache[cacheKey] = cached;
+                            }
+                        }
+                        else
+                        {
+                            _logger.Info("Using cached analysis for the sample repository");
+                        }
+
+                        if (cached != null) results.Add(cached);
+                        continue;
+                    }
+                    else if (IsRepositoryUrl(repo))
                     {
                         var (repoUrl, branchName) = ParseRepositoryUrl(repo);
-                        var tempDir = CloneRepository(repoUrl, branchName);
-
+                        tempDir = CloneRepository(repoUrl, branchName, allowSsh: !fromApi);
                         if (string.IsNullOrEmpty(tempDir))
                         {
-                            _logger.Warning($"Failed to clone repository: {repo}");
+                            _logger.Warning($"Failed to clone repository: {RedactRepository(repo)}");
                             continue;
                         }
-                        Directory.SetCurrentDirectory(tempDir);
+                        workDir = tempDir;
+                        display = RedactRepository(repoUrl);
                     }
-                    else if (Directory.Exists(repo))
+                    else if ((!fromApi || AllowLocalRepositories) && Directory.Exists(repo))
                     {
-                        Directory.SetCurrentDirectory(repo);
+                        workDir = Path.GetFullPath(repo);
+                        display = workDir;
                     }
                     else
                     {
-                        _logger.Warning($"Repository not found: {repo}");
+                        _logger.Warning(fromApi && !AllowLocalRepositories
+                            ? $"Rejected repository '{repo}': only https:// repository URLs are accepted."
+                            : $"Repository not found: {repo}");
                         continue;
                     }
 
-                    if (string.IsNullOrEmpty(requirementId))
-                    {
-                        _logger.Info("Performing complete analysis (no requirement ID specified)...");
-                        var analysis = PerformCompleteAnalysis();
-                        allAnalysisResults.Add(analysis);
-                    }
-                    else
-                    {
-                        var _currentDirectory = Directory.GetCurrentDirectory();
-                        var analysis = AnalyzeRequirementInRepository(requirementId, _currentDirectory);
-                        if (analysis != null)
-                        {
-                            allAnalysisResults.Add(analysis);
-                        }
-                    }
-                }
+                    var ctx = new RepoContext(workDir, pattern);
+                    var analysis = string.IsNullOrEmpty(requirementId)
+                        ? PerformCompleteAnalysis(ctx)
+                        : AnalyzeRequirementInRepository(ctx, requirementId);
 
-                if (allAnalysisResults.Count > 0)
-                {
-                    var mergedAnalysis = MergeAnalysisResults(allAnalysisResults);
-                    DisplayAnalysis(mergedAnalysis);
-                    ExportResults(mergedAnalysis);
+                    if (analysis != null)
+                    {
+                        // Never expose server-side temp paths; report the repository the user asked for.
+                        analysis.RepositoryPath = display;
+                        results.Add(analysis);
+                    }
                 }
-                else
+                finally
                 {
-                    _logger.Warning("No analysis results to display");
+                    if (tempDir != null)
+                    {
+                        DeleteDirectoryQuietly(tempDir);
+                    }
                 }
             }
-            finally
+
+            return results;
+        }
+
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, AnalysisResult> _sampleAnalysisCache = new();
+
+        /// <summary>Hash of every ref in the sample clone; changes whenever a fetch brings new commits.</summary>
+        private static string SampleRefsFingerprint(string repoPath)
+        {
+            var refs = GitRunner.Run(new[] { "show-ref" }, repoPath, TimeSpan.FromSeconds(30)).Output;
+            var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(refs));
+            return Convert.ToHexString(hash);
+        }
+
+        private readonly object _sampleLock = new();
+        private DateTime _sampleLastRefreshUtc = DateTime.MinValue;
+
+        private static string NormalizeRepositoryUrl(string url)
+        {
+            var normalized = RedactRepository(url.Trim()).TrimEnd('/');
+            return normalized.EndsWith(".git", StringComparison.OrdinalIgnoreCase)
+                ? normalized.Substring(0, normalized.Length - 4)
+                : normalized;
+        }
+
+        /// <summary>True when the input is exactly the configured sample repository (default branch).</summary>
+        private bool IsSampleRepository(string repo) =>
+            !string.IsNullOrWhiteSpace(_config.SampleRepository)
+            && string.Equals(NormalizeRepositoryUrl(repo), NormalizeRepositoryUrl(_config.SampleRepository), StringComparison.OrdinalIgnoreCase);
+
+        private string SampleClonePath =>
+            Path.Combine(Path.GetFullPath(_config.SampleCacheDirectory), RepositoryShortName(_config.SampleRepository));
+
+        /// <summary>
+        /// Returns the path of the persistent sample clone, cloning it on first use and fetching new
+        /// commits at most every SampleRefreshMinutes. Returns null if it can't be prepared, in which
+        /// case callers fall back to a normal temporary clone.
+        /// </summary>
+        private string? EnsureSampleClone()
+        {
+            var url = _config.SampleRepository;
+            if (string.IsNullOrWhiteSpace(url) || !InputValidator.IsValidCloneUrl(url, allowSsh: false))
+                return null;
+
+            var path = SampleClonePath;
+            lock (_sampleLock)
             {
-                Directory.SetCurrentDirectory(originalDirectory);
+                try
+                {
+                    if (Directory.Exists(Path.Combine(path, ".git")))
+                    {
+                        if (DateTime.UtcNow - _sampleLastRefreshUtc >= TimeSpan.FromMinutes(Math.Max(1, _config.SampleRefreshMinutes)))
+                        {
+                            // fetch only updates refs atomically, so concurrent readers are unaffected.
+                            var fetch = GitRunner.Run(new[] { "fetch", "--prune", "--quiet", "origin" }, path, CloneTimeout);
+                            if (fetch.ExitCode == 0)
+                                _logger.Info("Sample repository refreshed");
+                            else
+                                _logger.Warning($"Could not refresh sample repository (using cached copy): {fetch.Error}");
+                            _sampleLastRefreshUtc = DateTime.UtcNow;
+                        }
+                        return path;
+                    }
+
+                    _logger.Info($"Cloning sample repository into {path}...");
+                    DeleteDirectoryQuietly(path); // clear any half-finished clone
+                    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                    var clone = GitRunner.Run(new[] { "clone", "--no-recurse-submodules", "--", url, path }, timeout: CloneTimeout);
+                    if (clone.ExitCode != 0)
+                    {
+                        _logger.Warning($"Could not clone sample repository: {(clone.TimedOut ? "timed out" : clone.Error)}");
+                        DeleteDirectoryQuietly(path);
+                        return null;
+                    }
+
+                    _sampleLastRefreshUtc = DateTime.UtcNow;
+                    _logger.Success("Sample repository ready");
+                    return path;
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warning($"Sample repository unavailable: {ex.Message}");
+                    return null;
+                }
+            }
+        }
+
+        internal static bool AllowLocalRepositories =>
+            string.Equals(Environment.GetEnvironmentVariable("SCALPEL_ALLOW_LOCAL_REPOS"), "true", StringComparison.OrdinalIgnoreCase);
+
+        private static TimeSpan CloneTimeout =>
+            int.TryParse(Environment.GetEnvironmentVariable("SCALPEL_CLONE_TIMEOUT_SECONDS"), out var seconds) && seconds > 0
+                ? TimeSpan.FromSeconds(seconds)
+                : TimeSpan.FromMinutes(5);
+
+        /// <summary>Removes credentials, query strings and fragments from repository URLs before logging or reporting them.</summary>
+        internal static string RedactRepository(string repository)
+        {
+            if (Uri.TryCreate(repository, UriKind.Absolute, out var uri) &&
+                (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp))
+            {
+                var builder = new UriBuilder(uri) { UserName = string.Empty, Password = string.Empty, Query = string.Empty, Fragment = string.Empty };
+                return builder.Uri.GetLeftPart(UriPartial.Path);
+            }
+            return repository;
+        }
+
+        private void DeleteDirectoryQuietly(string path)
+        {
+            try
+            {
+                if (!Directory.Exists(path)) return;
+                // git marks pack files read-only, which makes Directory.Delete fail on Windows.
+                foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+                {
+                    File.SetAttributes(file, FileAttributes.Normal);
+                }
+                Directory.Delete(path, recursive: true);
+            }
+            catch (Exception ex)
+            {
+                _logger.Warning($"Could not delete temporary clone {path}: {ex.Message}");
             }
         }
 
@@ -292,11 +418,22 @@ namespace Scalpel.Enterprise
             return (repositoryUrl, branchName);
         }
 
-        private string CloneRepository(string repositoryUrl, string branchName = null)
+        private string? CloneRepository(string repositoryUrl, string? branchName = null, bool allowSsh = true)
         {
+            if (!InputValidator.IsValidCloneUrl(repositoryUrl, allowSsh))
+            {
+                _logger.Error("Rejected repository URL: only https:// URLs" + (allowSsh ? " and git@host:path SSH URLs" : "") + " are allowed.");
+                return null;
+            }
+            if (branchName != null && !InputValidator.IsValidBranchName(branchName))
+            {
+                _logger.Error($"Rejected branch name: '{branchName}' contains characters that are not allowed.");
+                return null;
+            }
+
             try
             {
-                var tempDir = Path.Combine(Path.GetTempPath(), "scalpel-" + Guid.NewGuid().ToString().Substring(0, 8));
+                var tempDir = Path.Combine(Path.GetTempPath(), "scalpel-" + Guid.NewGuid().ToString("N").Substring(0, 12));
                 Directory.CreateDirectory(tempDir);
 
                 _logger.Info($"Cloning repository to: {tempDir}");
@@ -305,38 +442,30 @@ namespace Scalpel.Enterprise
                     _logger.Info($"Checking out branch: {branchName}");
                 }
 
-                // Build clone command with optional branch
-                var cloneArgs = branchName != null 
-                    ? $"clone --branch {branchName} {repositoryUrl} {tempDir}"
-                    : $"clone {repositoryUrl} {tempDir}";
-
-                using var process = new Process
+                // Each value is its own argv entry; "--" ends option parsing before the positional arguments.
+                var cloneArgs = new List<string> { "clone", "--no-recurse-submodules" };
+                if (branchName != null)
                 {
-                    StartInfo = new ProcessStartInfo
-                    {
-                        FileName = "git",
-                        Arguments = cloneArgs,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    }
-                };
+                    cloneArgs.Add("--branch");
+                    cloneArgs.Add(branchName);
+                }
+                cloneArgs.Add("--");
+                cloneArgs.Add(repositoryUrl);
+                cloneArgs.Add(tempDir);
 
-                process.Start();
-                process.WaitForExit();
+                var result = GitRunner.Run(cloneArgs, timeout: CloneTimeout);
 
-                if (process.ExitCode == 0)
+                if (result.ExitCode == 0)
                 {
                     _logger.Success($"Repository cloned successfully");
                     return tempDir;
                 }
-                else
-                {
-                    var error = process.StandardError.ReadToEnd();
-                    _logger.Error($"Failed to clone repository: {error}");
-                    return null;
-                }
+
+                DeleteDirectoryQuietly(tempDir);
+                _logger.Error(result.TimedOut
+                    ? "Failed to clone repository: timed out"
+                    : $"Failed to clone repository: {result.Error}");
+                return null;
             }
             catch (Exception ex)
             {
@@ -345,67 +474,14 @@ namespace Scalpel.Enterprise
             }
         }
 
-        private (string cloneUrl, string branchName) ParseGitUrl(string webUrl)
-        {
-            var uri = new Uri(webUrl);
-            var path = uri.AbsolutePath;
-
-            string branchName = null;
-            string repoPath = path;
-
-            // Azure DevOps: https://dev.azure.com/org/project/_git/repo?version=GBbranch
-            if (uri.Host.Equals("dev.azure.com", StringComparison.OrdinalIgnoreCase) ||
-                uri.Host.EndsWith(".visualstudio.com", StringComparison.OrdinalIgnoreCase))
-            {
-                var query = System.Web.HttpUtility.ParseQueryString(uri.Query);
-                var version = query["version"]; // e.g. "GBdevelop"
-                if (!string.IsNullOrEmpty(version) && version.StartsWith("GB"))
-                    branchName = version.Substring(2); // strip "GB" prefix
-
-                // repoPath is already correct — Azure clone URL == web URL (without query)
-                var cloneUrl = $"{uri.Scheme}://{uri.Host}{path}";
-                return (cloneUrl, branchName);
-            }
-
-            // GitLab: /owner/repo/-/tree/branch
-            var gitlabTree = path.IndexOf("/-/tree/");
-            if (gitlabTree >= 0)
-            {
-                repoPath   = path.Substring(0, gitlabTree);
-                branchName = path.Substring(gitlabTree + 8).Split('?')[0].Trim('/');
-                return ($"{uri.Scheme}://{uri.Host}{repoPath}.git", branchName);
-            }
-
-            // GitHub: /owner/repo/tree/branch
-            var githubTree = path.IndexOf("/tree/");
-            if (githubTree >= 0)
-            {
-                repoPath   = path.Substring(0, githubTree);
-                branchName = path.Substring(githubTree + 6).Split('?')[0].Trim('/');
-                return ($"{uri.Scheme}://{uri.Host}{repoPath}.git", branchName);
-            }
-
-            // Bitbucket: /owner/repo/src/branch
-            var bitbucketSrc = path.IndexOf("/src/");
-            if (bitbucketSrc >= 0)
-            {
-                repoPath   = path.Substring(0, bitbucketSrc);
-                branchName = path.Substring(bitbucketSrc + 5).Split('?')[0].Trim('/');
-                return ($"{uri.Scheme}://{uri.Host}{repoPath}.git", branchName);
-            }
-
-            // No branch segment found — clone default branch
-            return ($"{uri.Scheme}://{uri.Host}{repoPath}.git", null);
-        }
-
-        private AnalysisResult PerformCompleteAnalysis()
+        private AnalysisResult PerformCompleteAnalysis(RepoContext ctx)
         {
             _logger.Info("Starting comprehensive repository analysis...");
 
-            var commitToReqs = BuildCommitToRequirementsMap();
-            var allCommitFiles = GetAllCommitFiles(commitToReqs.Keys);
-            var fileToReqs = BuildFileToRequirementsMap(commitToReqs, allCommitFiles);
-            var methodToReqs = BuildMethodToRequirementsMap(commitToReqs, allCommitFiles);
+            var commitToReqs = BuildCommitToRequirementsMap(ctx);
+            var allCommitFiles = GetAllCommitFiles(ctx, commitToReqs.Keys);
+            var fileToReqs = BuildFileToRequirementsMap(ctx, commitToReqs, allCommitFiles);
+            var methodToReqs = BuildMethodToRequirementsMap(ctx, commitToReqs, allCommitFiles);
 
             var analysis = new AnalysisResult
             {
@@ -413,24 +489,24 @@ namespace Scalpel.Enterprise
                 FileToRequirements = fileToReqs,
                 MethodToRequirements = methodToReqs,
                 AnalysisDate = DateTime.Now,
-                RepositoryPath = Directory.GetCurrentDirectory()
+                RepositoryPath = ctx.Path
             };
 
             return analysis;
         }
 
-        private AnalysisResult AnalyzeRequirementInRepository(string requirementId, string repositoryPath = null)
+        private AnalysisResult? AnalyzeRequirementInRepository(RepoContext ctx, string requirementId)
         {
             _logger.Info($"Analyzing requirement: {requirementId}");
 
-            var commits = GetCommitsForRequirement(requirementId, repositoryPath);
+            var commits = GetCommitsForRequirement(requirementId, ctx.Path);
             if (commits.Count == 0)
             {
                 _logger.Warning($"No commits found for {requirementId}");
                 return null;
             }
 
-            var commitToReqs = BuildCommitToRequirementsMap();
+            var commitToReqs = BuildCommitToRequirementsMap(ctx);
             _logger.Info($"[MERGE] Full commitToReqs: {commitToReqs.Count} commits");
             foreach (var kvp in commitToReqs.Take(5))
             {
@@ -438,11 +514,11 @@ namespace Scalpel.Enterprise
             }
             
             // Build COMPLETE mappings with ALL commits (to show all requirements per file/method)
-            var allCommitFiles = GetAllCommitFiles(commitToReqs.Keys);
+            var allCommitFiles = GetAllCommitFiles(ctx, commitToReqs.Keys);
             _logger.Info($"[MERGE] All commit files: {allCommitFiles.Count} commits with files");
-            var completeFileToReqs = BuildFileToRequirementsMap(commitToReqs, allCommitFiles);
+            var completeFileToReqs = BuildFileToRequirementsMap(ctx, commitToReqs, allCommitFiles);
             _logger.Info($"[MERGE] Complete files: {completeFileToReqs.Count} files");
-            var completeMethodToReqs = BuildMethodToRequirementsMap(commitToReqs, allCommitFiles);
+            var completeMethodToReqs = BuildMethodToRequirementsMap(ctx, commitToReqs, allCommitFiles);
             _logger.Info($"[MERGE] Complete methods: {completeMethodToReqs.Count} methods");
             
             // Filter commits to only those containing the specific requirement ID (for tracking changes)
@@ -457,11 +533,11 @@ namespace Scalpel.Enterprise
             }
             _logger.Info($"[MERGE] Filtered commitToReqs: {filteredCommitToReqs.Count} commits");
             
-            var filteredCommitFiles = GetAllCommitFiles(filteredCommitToReqs.Keys);
+            var filteredCommitFiles = GetAllCommitFiles(ctx, filteredCommitToReqs.Keys);
             _logger.Info($"[MERGE] Filtered commit files: {filteredCommitFiles.Count} commits with files");
-            var filteredFileToReqs = BuildFileToRequirementsMap(filteredCommitToReqs, filteredCommitFiles);
+            var filteredFileToReqs = BuildFileToRequirementsMap(ctx, filteredCommitToReqs, filteredCommitFiles);
             _logger.Info($"[MERGE] Filtered files: {filteredFileToReqs.Count} files");
-            var filteredMethodToReqs = BuildMethodToRequirementsMap(filteredCommitToReqs, filteredCommitFiles);
+            var filteredMethodToReqs = BuildMethodToRequirementsMap(ctx, filteredCommitToReqs, filteredCommitFiles);
             _logger.Info($"[MERGE] Filtered methods: {filteredMethodToReqs.Count} methods");
             
             // Merge: Use files/methods from filteredMapping, but Requirements from completeMapping
@@ -505,7 +581,7 @@ namespace Scalpel.Enterprise
                 FileToRequirements = mergedFileToReqs,
                 MethodToRequirements = mergedMethodToReqs,
                 AnalysisDate = DateTime.Now,
-                RepositoryPath = Directory.GetCurrentDirectory(),
+                RepositoryPath = ctx.Path,
                 FilteredByRequirementId = requirementId
             };
 
@@ -524,7 +600,7 @@ namespace Scalpel.Enterprise
             }
         }
 
-        private async Task AnalyzeWithRepositoriesAndPMAsync(List<string> repositories, string requirementId)
+        private async Task AnalyzeWithRepositoriesAndPMAsync(List<string> repositories, string? requirementId)
         {
             _logger.Info($"Analyzing {(repositories.Count > 0 ? repositories.Count + " repositories" : "current repository")} with PM integration...");
 
@@ -533,66 +609,17 @@ namespace Scalpel.Enterprise
                 repositories.Add(Directory.GetCurrentDirectory());
             }
 
-            var allAnalysisResults = new List<AnalysisResult>();
-            var originalDirectory = Directory.GetCurrentDirectory();
+            var allAnalysisResults = AnalyzeRepositoryList(repositories, requirementId, CreateConfiguredPattern(), fromApi: false);
 
-            try
+            if (allAnalysisResults.Count > 0)
             {
-                foreach (var repo in repositories)
-                {
-                    _logger.Info($"Processing repository: {repo}");
-
-                    if (IsRepositoryUrl(repo))
-                    {
-                        var (repoUrl, branchName) = ParseRepositoryUrl(repo);
-                        var tempDir = CloneRepository(repoUrl, branchName);
-                        if (string.IsNullOrEmpty(tempDir))
-                        {
-                            _logger.Warning($"Failed to clone repository: {repo}");
-                            continue;
-                        }
-                        Directory.SetCurrentDirectory(tempDir);
-                    }
-                    else if (Directory.Exists(repo))
-                    {
-                        Directory.SetCurrentDirectory(repo);
-                    }
-                    else
-                    {
-                        _logger.Warning($"Repository not found: {repo}");
-                        continue;
-                    }
-
-                    if (string.IsNullOrEmpty(requirementId))
-                    {
-                        _logger.Info("Performing complete analysis with PM enrichment...");
-                        var analysis = PerformCompleteAnalysis();
-                        allAnalysisResults.Add(analysis);
-                    }
-                    else
-                    {
-                        var analysis = AnalyzeRequirementInRepository(requirementId);
-                        if (analysis != null)
-                        {
-                            allAnalysisResults.Add(analysis);
-                        }
-                    }
-                }
-
-                if (allAnalysisResults.Count > 0)
-                {
-                    var mergedAnalysis = MergeAnalysisResults(allAnalysisResults);
-                    DisplayAnalysis(mergedAnalysis);
-                    await ExportResultsWithPMAsync(mergedAnalysis);
-                }
-                else
-                {
-                    _logger.Warning("No analysis results to display");
-                }
+                var mergedAnalysis = MergeAnalysisResults(allAnalysisResults);
+                DisplayAnalysis(mergedAnalysis);
+                await ExportResultsWithPMAsync(mergedAnalysis);
             }
-            finally
+            else
             {
-                Directory.SetCurrentDirectory(originalDirectory);
+                _logger.Warning("No analysis results to display");
             }
         }
 
@@ -864,90 +891,89 @@ namespace Scalpel.Enterprise
             _logger.Success($"HTML report: {path}");
         }
 
-        public AnalysisResult AnalyzeRepositoriesForApi(List<string> repositories, string requirementId, string requirementPattern = null)
+        public AnalysisResult AnalyzeRepositoriesForApi(List<string> repositories, string? requirementId, string? requirementPattern = null)
         {
-            _logger.Info($"API: Analyzing {(repositories?.Count > 0 ? repositories.Count + " repositories" : "current repository")}...");
+            _logger.Info($"API: Analyzing {repositories.Count} repositories...");
 
-            if (repositories == null || repositories.Count == 0)
-            {
-                repositories = new List<string> { Directory.GetCurrentDirectory() };
-            }
-
-            var allAnalysisResults = new List<AnalysisResult>();
-            var originalDirectory = Directory.GetCurrentDirectory();
-            var originalPattern = _config.RequirementPattern;
-
+            Regex pattern;
             if (!string.IsNullOrWhiteSpace(requirementPattern))
             {
                 _logger.Info($"Using override requirement pattern: {requirementPattern}");
-                Console.WriteLine($"⚙️  Using override requirement pattern: {requirementPattern}");
-                _config.RequirementPattern = requirementPattern;
+                if (!InputValidator.TryCreatePattern(requirementPattern, out var custom, out var error))
+                    throw new ArgumentException(error);
+                pattern = custom!;
             }
-            Console.WriteLine($"🔍 Analyzing repositories: {string.Join(", ", repositories)} for requirement ID: {requirementId ?? "N/A"} with pattern: {_config.RequirementPattern}");
-            _logger.Info($"Request requirement pattern: {requirementPattern}");
-
-            try
+            else
             {
-                foreach (var repo in repositories)
-                {
-                    _logger.Info($"Processing repository: {repo}");
-                    if (IsRepositoryUrl(repo))
-                    {
-                        var (repoUrl, branchName) = ParseRepositoryUrl(repo);
-                        var tempDir = CloneRepository(repoUrl, branchName);
-                        if (string.IsNullOrEmpty(tempDir))
-                        {
-                            _logger.Warning($"Failed to clone repository: {repo}");
-                            continue;
-                        }
-                        Directory.SetCurrentDirectory(tempDir);
-                    }
-                    else if (Directory.Exists(repo))
-                    {
-                        Directory.SetCurrentDirectory(repo);
-                    }
-                    else
-                    {
-                        _logger.Warning($"Repository not found: {repo}");
-                        continue;
-                    }
-
-                    if (string.IsNullOrEmpty(requirementId))
-                    {
-                        var analysis = PerformCompleteAnalysis();
-                        allAnalysisResults.Add(analysis);
-                    }
-                    else
-                    {
-                        var analysis = AnalyzeRequirementInRepository(requirementId);
-                        if (analysis != null) allAnalysisResults.Add(analysis);
-                    }
-                }
-
-                if (allAnalysisResults.Count > 0)
-                {
-                    return MergeAnalysisResults(allAnalysisResults);
-                }
-
-                return new AnalysisResult
-                {
-                    CommitToRequirements = new Dictionary<string, List<string>>(),
-                    FileToRequirements = new Dictionary<string, HashSet<string>>(),
-                    MethodToRequirements = new Dictionary<string, MethodInfo>(),
-                    AnalysisDate = DateTime.Now,
-                    RepositoryPath = Directory.GetCurrentDirectory(),
-                    RepositoryPaths = repositories
-                };
+                pattern = CreateConfiguredPattern();
             }
-            finally
+
+            var allAnalysisResults = AnalyzeRepositoryList(repositories, requirementId, pattern, fromApi: true);
+
+            if (allAnalysisResults.Count > 0)
             {
-                // restore working directory and pattern
-                Directory.SetCurrentDirectory(originalDirectory);
-                if (!string.IsNullOrWhiteSpace(requirementPattern))
+                return MergeAnalysisResults(allAnalysisResults);
+            }
+
+            return new AnalysisResult
+            {
+                CommitToRequirements = new Dictionary<string, List<string>>(),
+                FileToRequirements = new Dictionary<string, HashSet<string>>(),
+                MethodToRequirements = new Dictionary<string, MethodInfo>(),
+                AnalysisDate = DateTime.Now,
+                RepositoryPaths = repositories.Select(RedactRepository).ToList()
+            };
+        }
+
+        private const int MaxRepositoriesPerRequest = 10;
+        private static readonly HashSet<string> SupportedFormats = new(StringComparer.OrdinalIgnoreCase) { "json", "html", "csv" };
+        private readonly SemaphoreSlim _apiConcurrency = new(
+            int.TryParse(Environment.GetEnvironmentVariable("SCALPEL_MAX_CONCURRENT_REPORTS"), out var n) && n > 0 ? n : 2);
+
+        /// <summary>Returns a client-facing error message, or null when the request is acceptable.</summary>
+        private string? ValidateApiRequest(GenerateRequest request)
+        {
+            var repos = request.Repositories?.Where(r => !string.IsNullOrWhiteSpace(r)).Select(r => r.Trim()).ToList() ?? new List<string>();
+            if (repos.Count == 0)
+                return "At least one repository URL is required.";
+            if (repos.Count > MaxRepositoriesPerRequest)
+                return $"At most {MaxRepositoriesPerRequest} repositories can be analyzed per request.";
+            request.Repositories = repos;
+
+            foreach (var repo in repos)
+            {
+                if (IsRepositoryUrl(repo))
                 {
-                    _config.RequirementPattern = originalPattern;
+                    var (url, branch) = ParseRepositoryUrl(repo);
+                    if (!InputValidator.IsValidCloneUrl(url, allowSsh: false))
+                        return $"Repository '{repo}' is not allowed: only https:// URLs are accepted.";
+                    if (branch != null && !InputValidator.IsValidBranchName(branch))
+                        return $"Branch name in '{repo}' contains characters that are not allowed.";
+                }
+                else if (!AllowLocalRepositories)
+                {
+                    return $"Repository '{repo}' is not allowed: only https:// URLs are accepted.";
                 }
             }
+
+            var reqId = request.RequirementIds?.FirstOrDefault(r => !string.IsNullOrWhiteSpace(r))?.Trim();
+            if (reqId != null && !InputValidator.IsValidRequirementId(reqId))
+                return $"Requirement ID '{reqId}' is not valid. Use letters, digits, '.', '_' or '-' (for example PSW-1234).";
+
+            if (!string.IsNullOrWhiteSpace(request.RequirementPattern))
+            {
+                if (!InputValidator.TryCreatePattern(request.RequirementPattern, out _, out var patternError))
+                    return patternError;
+            }
+            else if (!InputValidator.TryCreatePattern(_config.RequirementPattern, out _, out _))
+            {
+                return "No requirement pattern was given and the server's configured RequirementPattern is invalid. Please provide one.";
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.Format) && !SupportedFormats.Contains(request.Format))
+                return "Format must be json, html or csv.";
+
+            return null;
         }
 
         public void StartWebHost()
@@ -960,10 +986,18 @@ namespace Scalpel.Enterprise
             var cwd = Directory.GetCurrentDirectory();
             var wwwrootInCwd = Path.Combine(cwd, "wwwroot");
             
+            var wwwrootNextToExe = Path.Combine(AppContext.BaseDirectory, "wwwroot");
+
             if (Directory.Exists(wwwrootInCwd))
             {
                 contentRoot = cwd;
                 webRoot = wwwrootInCwd;
+            }
+            else if (Directory.Exists(wwwrootNextToExe))
+            {
+                // Published/release binaries ship wwwroot next to the executable
+                contentRoot = AppContext.BaseDirectory;
+                webRoot = wwwrootNextToExe;
             }
             else
             {
@@ -986,21 +1020,62 @@ namespace Scalpel.Enterprise
             var builder = WebApplication.CreateBuilder(options);
             var app = builder.Build();
 
+            // Bind address: loopback by default; containers set SCALPEL_HOST=0.0.0.0 explicitly.
+            var bindHost = Environment.GetEnvironmentVariable("SCALPEL_HOST");
+            if (string.IsNullOrWhiteSpace(bindHost)) bindHost = "127.0.0.1";
+            var loopbackOnly = bindHost is "127.0.0.1" or "localhost" or "::1" or "[::1]";
+
             app.UseDefaultFiles();
             app.UseStaticFiles();
 
             app.MapPost("/api/generate-report", async (HttpContext ctx) =>
             {
+                var rejection = WebRequestGuard.Check(ctx.Request, loopbackOnly);
+                if (rejection != null)
+                {
+                    _logger.Warning($"API request rejected: {rejection.Value.reason}");
+                    ctx.Response.StatusCode = rejection.Value.status;
+                    await ctx.Response.WriteAsync(rejection.Value.reason);
+                    return;
+                }
+
+                GenerateRequest? request;
                 try
                 {
-                    var request = await JsonSerializer.DeserializeAsync<GenerateRequest>(ctx.Request.Body);
-                    request ??= new GenerateRequest();
+                    request = await JsonSerializer.DeserializeAsync<GenerateRequest>(ctx.Request.Body);
+                }
+                catch (JsonException)
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    await ctx.Response.WriteAsync("Request body is not valid JSON");
+                    return;
+                }
+                request ??= new GenerateRequest();
 
-                    var repos = request.Repositories ?? new List<string>();
-                    var reqId = request.RequirementIds?.FirstOrDefault();
+                var validationError = ValidateApiRequest(request);
+                if (validationError != null)
+                {
+                    _logger.Warning($"API request rejected: {validationError}");
+                    ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    await ctx.Response.WriteAsync(validationError);
+                    return;
+                }
 
-                    var analysis = AnalyzeRepositoriesForApi(repos, reqId, request.RequirementPattern);
-                    var format = (request.Format ?? "json").ToLower();
+                // Clones are expensive: cap concurrent analyses instead of queueing unbounded work.
+                if (!await _apiConcurrency.WaitAsync(TimeSpan.Zero))
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                    await ctx.Response.WriteAsync("The server is busy with other reports. Please try again shortly.");
+                    return;
+                }
+
+                try
+                {
+                    var repos = request.Repositories!.Select(r => r.Trim()).ToList();
+                    var reqId = request.RequirementIds?.FirstOrDefault(r => !string.IsNullOrWhiteSpace(r))?.Trim();
+
+                    var analysis = await Task.Run(() => AnalyzeRepositoriesForApi(repos, reqId, request.RequirementPattern));
+                    var format = (request.Format ?? "json").ToLowerInvariant();
 
                     // Fetch PM data if platform specified
                     Dictionary<string, PMTicket> ticketData = new Dictionary<string, PMTicket>();
@@ -1036,11 +1111,93 @@ namespace Scalpel.Enterprise
                     ctx.Response.StatusCode = 400;
                     await ctx.Response.WriteAsync("Unknown format");
                 }
+                catch (RegexMatchTimeoutException)
+                {
+                    _logger.Warning("API request aborted: requirement pattern took too long to evaluate");
+                    ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    await ctx.Response.WriteAsync("The requirement pattern is too slow to evaluate. Please simplify it.");
+                }
                 catch (Exception ex)
                 {
                     _logger.Error($"API error: {ex.Message}");
                     ctx.Response.StatusCode = 500;
                     await ctx.Response.WriteAsync("Server error");
+                }
+                finally
+                {
+                    _apiConcurrency.Release();
+                }
+            });
+
+            // "What will my change affect?": requirements to retest for the files/methods being changed.
+            app.MapPost("/api/impact", async (HttpContext ctx) =>
+            {
+                var rejection = WebRequestGuard.Check(ctx.Request, loopbackOnly);
+                if (rejection != null)
+                {
+                    ctx.Response.StatusCode = rejection.Value.status;
+                    await ctx.Response.WriteAsync(rejection.Value.reason);
+                    return;
+                }
+
+                ImpactRequest? request;
+                try
+                {
+                    request = await JsonSerializer.DeserializeAsync<ImpactRequest>(ctx.Request.Body);
+                }
+                catch (JsonException)
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    await ctx.Response.WriteAsync("Request body is not valid JSON");
+                    return;
+                }
+                request ??= new ImpactRequest();
+
+                var validationError = ValidateApiRequest(request) ?? ImpactService.ValidateTargets(request.Targets);
+                if (validationError != null)
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    await ctx.Response.WriteAsync(validationError);
+                    return;
+                }
+
+                if (!await _apiConcurrency.WaitAsync(TimeSpan.Zero))
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                    await ctx.Response.WriteAsync("The server is busy with other reports. Please try again shortly.");
+                    return;
+                }
+
+                try
+                {
+                    var repos = request.Repositories!.Select(r => r.Trim()).ToList();
+                    // A full (unfiltered) analysis: every requirement that ever touched each file/method.
+                    var analysis = await Task.Run(() => AnalyzeRepositoriesForApi(repos, null, request.RequirementPattern));
+
+                    Dictionary<string, PMTicket>? tickets = null;
+                    if (!string.IsNullOrWhiteSpace(request.PmPlatform))
+                    {
+                        tickets = await FetchPMDataForPlatformAsync(analysis, request.PmPlatform);
+                    }
+
+                    var impact = ImpactService.FindImpact(analysis, request.Targets!, tickets);
+                    ctx.Response.ContentType = "application/json";
+                    await ctx.Response.WriteAsync(JsonSerializer.Serialize(impact, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    await ctx.Response.WriteAsync("The requirement pattern is too slow to evaluate. Please simplify it.");
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error($"Impact API error: {ex.Message}");
+                    ctx.Response.StatusCode = 500;
+                    await ctx.Response.WriteAsync("Server error");
+                }
+                finally
+                {
+                    _apiConcurrency.Release();
                 }
             });
 
@@ -1054,13 +1211,39 @@ namespace Scalpel.Enterprise
                 port = envPort;
             }
             
-            _logger.Info($"Starting web server on http://0.0.0.0:{port}");
+            var urlHost = bindHost.Contains(':') && !bindHost.StartsWith("[") ? $"[{bindHost}]" : bindHost;
+            _logger.Info($"Starting web server on http://{urlHost}:{port}");
+            if (!loopbackOnly)
+            {
+                _logger.Warning("The web server is reachable from other machines and has no authentication. Only expose it on a trusted network.");
+            }
             _logger.Info($"Content root: {contentRoot}");
+
+            // Pre-clone the sample repository in the background so the demo button is fast from the first click.
+            if (!string.IsNullOrWhiteSpace(_config.SampleRepository))
+            {
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        if (EnsureSampleClone() == null) return;
+                        // Warm the cache with the demo button's request, and with the full analysis
+                        // used by the "What will my change affect?" sample.
+                        AnalyzeRepositoryList(new[] { _config.SampleRepository! }, _config.SampleRequirementId, CreateConfiguredPattern(), fromApi: true);
+                        AnalyzeRepositoryList(new[] { _config.SampleRepository! }, null, CreateConfiguredPattern(), fromApi: true);
+                        _logger.Success("Sample report pre-generated");
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.Warning($"Could not pre-generate sample report: {ex.Message}");
+                    }
+                });
+            }
             _logger.Info($"Static files from: {Path.Combine(contentRoot, "wwwroot")}");
-            
+
             try
             {
-                app.Run($"http://0.0.0.0:{port}");
+                app.Run($"http://{urlHost}:{port}");
             }
             catch (Exception ex)
             {
@@ -1087,7 +1270,7 @@ namespace Scalpel.Enterprise
             {
                 var reqs = string.Join(";", entry.Value);
                 var riskLevel = GetRiskLevel(entry.Value.Count);
-                csv.AppendLine($"\"{entry.Key}\",\"{reqs}\",\"{riskLevel}\",{entry.Value.Count}");
+                csv.AppendLine($"{ReportService.CsvField(entry.Key)},{ReportService.CsvField(reqs)},{ReportService.CsvField(riskLevel)},{entry.Value.Count}");
             }
 
             return csv.ToString();
@@ -1104,9 +1287,17 @@ namespace Scalpel.Enterprise
                 RepositoryPaths = results.Select(r => r.RepositoryPath).ToList()
             };
 
+            var usedPrefixes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var result in results)
             {
-                var repoPrefix = Path.GetFileName(result.RepositoryPath) ?? "repo";
+                var repoPrefix = RepositoryShortName(result.RepositoryPath);
+                var candidate = repoPrefix;
+                for (var n = 2; !usedPrefixes.Add(candidate); n++)
+                {
+                    candidate = $"{repoPrefix}-{n}";
+                }
+                repoPrefix = candidate;
+                mergedAnalysis.RepositoryNames.Add(repoPrefix);
                 foreach (var (commit, reqs) in result.CommitToRequirements)
                 {
                     var key = $"{repoPrefix}:{commit}";
@@ -1141,6 +1332,18 @@ namespace Scalpel.Enterprise
             return mergedAnalysis;
         }
 
+        /// <summary>"https://host/org/repo.git" -> "repo", "C:\\src\\app\\" -> "app".</summary>
+        private static string RepositoryShortName(string? repository)
+        {
+            var trimmed = (repository ?? string.Empty).TrimEnd('/', '\\');
+            var name = trimmed.Substring(Math.Max(trimmed.LastIndexOfAny(new[] { '/', '\\', ':' }) + 1, 0));
+            if (name.EndsWith(".git", StringComparison.OrdinalIgnoreCase))
+            {
+                name = name.Substring(0, name.Length - 4);
+            }
+            return string.IsNullOrWhiteSpace(name) ? "repo" : name;
+        }
+
         private void AnalyzeFileImpact(string filePath)
         {
             _logger.Info($"Analyzing impact of: {filePath}");
@@ -1167,9 +1370,10 @@ namespace Scalpel.Enterprise
         private void FindHotspots()
         {
             _logger.Info("Finding code hotspots...");
+            var ctx = CurrentDirectoryContext();
 
-            var fileChangeFrequency = GetFileChangeFrequency();
-            var complexity = AnalyzeComplexity();
+            var fileChangeFrequency = GetFileChangeFrequency(ctx);
+            var complexity = AnalyzeComplexity(ctx);
 
             var hotspots = fileChangeFrequency
                 .Join(complexity,
@@ -1198,13 +1402,14 @@ namespace Scalpel.Enterprise
         private void GenerateReport(string format)
         {
             _logger.Info($"Generating {format} report...");
+            var ctx = CurrentDirectoryContext();
 
             var analysis = new AnalysisResult
             {
-                CommitToRequirements = BuildCommitToRequirementsMap(),
-                FileToRequirements = BuildFileToRequirementsMap(null),
+                CommitToRequirements = BuildCommitToRequirementsMap(ctx),
+                FileToRequirements = BuildFileToRequirementsMap(ctx, null),
                 AnalysisDate = DateTime.Now,
-                RepositoryPath = Directory.GetCurrentDirectory()
+                RepositoryPath = ctx.Path
             };
 
             switch (format.ToLower())
@@ -1227,10 +1432,10 @@ namespace Scalpel.Enterprise
             }
         }
 
-        private Dictionary<string, List<string>> BuildCommitToRequirementsMap()
+        private Dictionary<string, List<string>> BuildCommitToRequirementsMap(RepoContext ctx)
         {
             _logger.Info("🔍 [C2R] Starting BuildCommitToRequirementsMap...");
-            var logLines = RunGitCommand("log --pretty=format:\"%H %s\" --all --no-merges");
+            var logLines = RunGitCommand(ctx.Path, "log", "--pretty=format:%H %s", "--all", "--no-merges");
             if (string.IsNullOrWhiteSpace(logLines))
             {
                 _logger.Warning("⚠️ [C2R] No commits found in repository");
@@ -1243,12 +1448,6 @@ namespace Scalpel.Enterprise
 
             foreach (var line in lines)
             {
-                var matches = _config.RequirementRegex.Matches(line);
-                if (matches.Count == 0)
-                {
-                    _logger.Debug($"[C2R] No requirements found in: {line.Substring(0, Math.Min(60, line.Length))}");
-                    continue;
-                }
                 if (line.Length < 40)
                 {
                     _logger.Warning($"⚠️ [C2R] Line too short (<40 chars), skipping: {line}");
@@ -1256,6 +1455,13 @@ namespace Scalpel.Enterprise
                 }
 
                 var commitHash = line.Substring(0, 40);
+                var subject = line.Length > 41 ? line.Substring(41) : string.Empty;
+                var matches = ctx.Pattern.Matches(subject);
+                if (matches.Count == 0)
+                {
+                    _logger.Debug($"[C2R] No requirements found in: {line.Substring(0, Math.Min(60, line.Length))}");
+                    continue;
+                }
                 var requirements = matches.Select(m => m.Value).Distinct().ToList();
                 commitToRequirements[commitHash] = requirements;
                 _logger.Debug($"✓ [C2R] Commit {commitHash.Substring(0, 8)}... -> {string.Join(", ", requirements)}");
@@ -1267,51 +1473,23 @@ namespace Scalpel.Enterprise
 
         private List<string> GetCommitsForRequirement(string requirementId, string repositoryPath = null)
         {
-            var output = RunGitCommand($"log --grep={requirementId} --oneline --no-merges", repositoryPath);
+            if (!InputValidator.IsValidRequirementId(requirementId))
+            {
+                _logger.Warning($"Rejected requirement ID '{requirementId}': only letters, digits, '.', '_' and '-' are allowed.");
+                return new List<string>();
+            }
+
+            // --grep=<value> is a single argv entry, so the ID can never become a separate git option.
+            var output = RunGitCommand(repositoryPath, "log", $"--grep={requirementId}", "--fixed-strings", "--oneline", "--no-merges");
             return string.IsNullOrWhiteSpace(output)
                 ? new List<string>()
                 : output.Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries).ToList();
         }
 
-        private HashSet<string> GetAffectedFiles(List<string> commits)
-        {
-            var files = new HashSet<string>();
-            foreach (var commit in commits)
-            {
-                var hash = commit.Split(' ')[0];
-                var changedFiles = GetFilesChangedInCommit(hash);
-                foreach (var file in changedFiles)
-                {
-                    files.Add(file);
-                }
-            }
-            return files;
-        }
-
-        private HashSet<string> GetAffectedMethods(List<string> commits)
-        {
-            var methods = new HashSet<string>();
-            return methods;
-        }
-
-        private List<string> AnalyzeDependencies(HashSet<string> files)
-        {
-            var dependencies = new List<string>();
-            return dependencies;
-        }
-
-        private double CalculateRiskScore(HashSet<string> files, HashSet<string> methods, List<string> dependencies)
-        {
-            double fileScore = files.Count * 0.3;
-            double methodScore = methods.Count * 0.2;
-            double dependencyScore = dependencies.Count * 0.5;
-
-            return Math.Min(fileScore + methodScore + dependencyScore, 100);
-        }
-
         private HashSet<string> GetRequirementsForFile(string filePath)
         {
-            var fileToReqs = BuildFileToRequirementsMap(null);
+            var ctx = CurrentDirectoryContext();
+            var fileToReqs = BuildFileToRequirementsMap(ctx, null);
             return fileToReqs.ContainsKey(filePath) ? fileToReqs[filePath] : new HashSet<string>();
         }
 
@@ -1325,9 +1503,9 @@ namespace Scalpel.Enterprise
             return new List<string>();
         }
 
-        private Dictionary<string, int> GetFileChangeFrequency()
+        private Dictionary<string, int> GetFileChangeFrequency(RepoContext ctx)
         {
-            var output = RunGitCommand("log --name-only --pretty=format:");
+            var output = RunGitCommand(ctx.Path, "log", "--name-only", "--pretty=format:");
             var files = output.Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
 
             return files
@@ -1336,11 +1514,11 @@ namespace Scalpel.Enterprise
                 .ToDictionary(g => g.Key, g => g.Count());
         }
 
-        private Dictionary<string, int> AnalyzeComplexity()
+        private Dictionary<string, int> AnalyzeComplexity(RepoContext ctx)
         {
             var complexity = new Dictionary<string, int>();
 
-            var csFiles = Directory.GetFiles(Directory.GetCurrentDirectory(), "*.cs", SearchOption.AllDirectories);
+            var csFiles = Directory.GetFiles(ctx.Path, "*.cs", SearchOption.AllDirectories);
 
             foreach (var file in csFiles)
             {
@@ -1356,7 +1534,7 @@ namespace Scalpel.Enterprise
                     var loopCount = root.DescendantNodes().OfType<ForStatementSyntax>().Count() +
                                    root.DescendantNodes().OfType<WhileStatementSyntax>().Count();
 
-                    var relativePath = Path.GetRelativePath(Directory.GetCurrentDirectory(), file);
+                    var relativePath = Path.GetRelativePath(ctx.Path, file);
                     complexity[relativePath] = methodCount + classCount + ifCount + loopCount;
                 }
                 catch
@@ -1404,15 +1582,6 @@ namespace Scalpel.Enterprise
             }
         }
 
-        private void DisplayRequirementImpact(RequirementImpact impact)
-        {
-            Console.WriteLine($"\n📋 Requirement: {impact.RequirementId}");
-            Console.WriteLine($"   Commits: {impact.CommitCount}");
-            Console.WriteLine($"   Files: {impact.AffectedFiles.Count}");
-            Console.WriteLine($"   Methods: {impact.AffectedMethods.Count}");
-            Console.WriteLine($"   Risk Score: {impact.RiskScore:F2}/100");
-        }
-
         private void ExportResults(AnalysisResult analysis)
         {
             var outputDir = Path.GetFullPath(_config.OutputDirectory);
@@ -1450,7 +1619,7 @@ namespace Scalpel.Enterprise
             {
                 var reqs = string.Join(";", entry.Value);
                 var riskLevel = GetRiskLevel(entry.Value.Count);
-                csv.AppendLine($"\"{entry.Key}\",\"{reqs}\",\"{riskLevel}\",{entry.Value.Count}");
+                csv.AppendLine($"{ReportService.CsvField(entry.Key)},{ReportService.CsvField(reqs)},{ReportService.CsvField(riskLevel)},{entry.Value.Count}");
             }
 
             var path = Path.Combine(outputDir, "traceability-report.csv");
@@ -1474,7 +1643,7 @@ namespace Scalpel.Enterprise
 
             foreach (var file in analysis.FileToRequirements.Where(f => f.Value.Count > 1).OrderByDescending(f => f.Value.Count))
             {
-                md.AppendLine($"| {file.Key} | {string.Join(", ", file.Value)} | {file.Value.Count} |");
+                md.AppendLine($"| {file.Key.Replace("|", "\\|")} | {string.Join(", ", file.Value).Replace("|", "\\|")} | {file.Value.Count} |");
             }
 
             var path = Path.Combine(outputDir, "traceability-report.md");
@@ -1485,21 +1654,6 @@ namespace Scalpel.Enterprise
         private string GenerateHtmlReport(AnalysisResult analysis)
         {
             return _reportService.GenerateHtmlReport(analysis);
-        }
-
-        private string GenerateBadgeHtml(List<string> reqs)
-        {
-            if (reqs.Count <= 3)
-            {
-                return string.Join("", reqs.Select(r => $"<span class='badge'>{r}</span>"));
-            }
-
-            var badgesHtml = $"<span class='badge'>{reqs[0]}</span>" +
-                           $"<button class='expand-btn' onclick='expandBadges(this)'>+{reqs.Count - 1}</button>" +
-                           $"<div class='expanded-badges' style='display:none'>" +
-                           string.Join("", reqs.Skip(1).Select(r => $"<span class='badge'>{r}</span>")) +
-                           $"</div>";
-            return badgesHtml;
         }
 
         private int GetRiskNumericValue(int requirementCount)
@@ -1514,19 +1668,10 @@ namespace Scalpel.Enterprise
             };
         }
 
-        private string[] GetFilesChangedInCommit(string commitHash)
-        {
-            var filesOutput = RunGitCommand($"diff-tree --no-commit-id --name-only --root -r {commitHash}");
-            return filesOutput.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
-                              .Select(f => f.Trim())
-                              .Where(f => !string.IsNullOrWhiteSpace(f))
-                              .ToArray();
-        }
-
-        private Dictionary<string, List<(int start, int end)>> GetChangedLineRangesByFile(string commitHash)
+        private Dictionary<string, List<(int start, int end)>> GetChangedLineRangesByFile(RepoContext ctx, string commitHash)
         {
             _logger.Debug($"[LR] Parsing line ranges for commit {commitHash.Substring(0, 8)}...");
-            var diffOutput = RunGitCommand($"show {commitHash}");
+            var diffOutput = RunGitCommand(ctx.Path, "show", commitHash);
             var changedLineRangesByFile = new Dictionary<string, List<(int start, int end)>>();
             string currentFile = null;
             int lineRangesFound = 0;
@@ -1596,22 +1741,10 @@ namespace Scalpel.Enterprise
             return changedLineRangesByFile;
         }
 
-        private List<(int start, int end)> GetChangedLineRanges(string commitHash)
-        {
-            var rangesByFile = GetChangedLineRangesByFile(commitHash);
-            var allRanges = new List<(int start, int end)>();
-            foreach (var ranges in rangesByFile.Values)
-            {
-                allRanges.AddRange(ranges);
-            }
-            return allRanges;
-        }
-
-        private IEnumerable<MethodDeclarationSyntax> GetMethodsFromFile(string filePath)
+        private IEnumerable<MethodDeclarationSyntax> GetMethodsFromSource(string code)
         {
             try
             {
-                var code = File.ReadAllText(filePath);
                 var tree = CSharpSyntaxTree.ParseText(code);
                 var root = tree.GetRoot();
                 return root.DescendantNodes().OfType<MethodDeclarationSyntax>();
@@ -1633,39 +1766,30 @@ namespace Scalpel.Enterprise
             return a.start <= b.end && b.start <= a.end;
         }
 
-        private string RunGitCommand(string arguments, string repositoryPath = null)
+        private string RunGitCommand(string? repositoryPath, params string[] arguments)
         {
             try
             {
-                _logger.Debug($"[GIT] Running: git {arguments.Substring(0, Math.Min(80, arguments.Length))}");
-                
-                using var process = new Process
-                {
-                    StartInfo = new ProcessStartInfo
-                    {
-                        FileName = "git",
-                        Arguments = arguments,
-                        WorkingDirectory = repositoryPath ?? string.Empty,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    }
-                };
+                var display = string.Join(' ', arguments);
+                _logger.Debug($"[GIT] Running: git {display.Substring(0, Math.Min(80, display.Length))}");
 
-                process.Start();
-                var output = process.StandardOutput.ReadToEnd();
-                var error = process.StandardError.ReadToEnd();
-                process.WaitForExit();
+                // core.quotePath=false keeps non-ASCII paths verbatim so they can be looked up again.
+                var result = GitRunner.Run(new[] { "-c", "core.quotePath=false" }.Concat(arguments), repositoryPath);
 
-                if (!string.IsNullOrWhiteSpace(error) && process.ExitCode != 0)
+                if (result.TimedOut)
                 {
-                    _logger.Error($"[GIT] Error: {error}");
-                    return output; // Return whatever output we got even if there's an error
+                    _logger.Error("[GIT] Command timed out");
+                    return result.Output;
                 }
 
-                _logger.Debug($"[GIT] Output: {output.Length} bytes, exit code: {process.ExitCode}");
-                return output;
+                if (!string.IsNullOrWhiteSpace(result.Error) && result.ExitCode != 0)
+                {
+                    _logger.Error($"[GIT] Error: {result.Error}");
+                    return result.Output; // Return whatever output we got even if there's an error
+                }
+
+                _logger.Debug($"[GIT] Output: {result.Output.Length} bytes, exit code: {result.ExitCode}");
+                return result.Output;
             }
             catch (Exception ex)
             {
@@ -1675,14 +1799,15 @@ namespace Scalpel.Enterprise
         }
 
         private Dictionary<string, HashSet<string>> BuildFileToRequirementsMap(
+            RepoContext ctx,
             Dictionary<string, List<string>> commitToRequirements,
             Dictionary<string, string[]> allCommitFiles = null)
         {
             _logger.Info("🔍 [F2R] Starting BuildFileToRequirementsMap...");
-            commitToRequirements ??= BuildCommitToRequirementsMap();
+            commitToRequirements ??= BuildCommitToRequirementsMap(ctx);
             _logger.Info($"[F2R] commitToRequirements: {commitToRequirements.Count} entries");
             
-            allCommitFiles ??= GetAllCommitFiles(commitToRequirements.Keys);
+            allCommitFiles ??= GetAllCommitFiles(ctx, commitToRequirements.Keys);
             _logger.Info($"[F2R] allCommitFiles: {allCommitFiles.Count} entries");
 
             var fileToRequirements = new Dictionary<string, HashSet<string>>();
@@ -1719,11 +1844,12 @@ namespace Scalpel.Enterprise
         }
 
         private Dictionary<string, MethodInfo> BuildMethodToRequirementsMap(
+            RepoContext ctx,
             Dictionary<string, List<string>> commitToRequirements,
             Dictionary<string, string[]> allCommitFiles = null)
         {
             _logger.Info("🔍 [M2R] Starting BuildMethodToRequirementsMap...");
-            allCommitFiles ??= GetAllCommitFiles(commitToRequirements.Keys);
+            allCommitFiles ??= GetAllCommitFiles(ctx, commitToRequirements.Keys);
             _logger.Info($"[M2R] Processing {commitToRequirements.Count} commits, {allCommitFiles.Count} have files");
             
             var methodToReqs = new Dictionary<string, MethodInfo>();
@@ -1743,20 +1869,12 @@ namespace Scalpel.Enterprise
                 var filesChanged = allCommitFiles[commitHash];
                 _logger.Debug($"[M2R] Commit {commitHash.Substring(0, 8)}... has {filesChanged.Length} file(s)");
                 
-                var changedLineRangesByFile = GetChangedLineRangesByFile(commitHash);
+                var changedLineRangesByFile = GetChangedLineRangesByFile(ctx, commitHash);
                 _logger.Debug($"[M2R] Got line ranges for {changedLineRangesByFile.Count} file(s)");
 
                 foreach (var file in filesChanged.Where(f => f.EndsWith(".cs")))
                 {
                     var normalizedFile = file.Replace("\\", "/");
-                    var absolutePath = Path.Combine(Directory.GetCurrentDirectory(), file);
-                    
-                    if (!File.Exists(absolutePath))
-                    {
-                        _logger.Debug($"[M2R] File not found: {absolutePath}");
-                        continue;
-                    }
-
                     // Get line ranges for THIS specific file
                     var fileLineRanges = new List<(int start, int end)>();
                     
@@ -1781,7 +1899,15 @@ namespace Scalpel.Enterprise
 
                     try
                     {
-                        var methods = GetMethodsFromFile(absolutePath);
+                        // Hunk line numbers refer to the file as of this commit, so parse that version
+                        // (not the working tree, which may have moved or removed the code since).
+                        var sourceAtCommit = RunGitCommand(ctx.Path, "show", $"{commitHash}:{normalizedFile}");
+                        if (string.IsNullOrEmpty(sourceAtCommit))
+                        {
+                            _logger.Debug($"[M2R] Could not read {file} at {commitHash.Substring(0, 8)}");
+                            continue;
+                        }
+                        var methods = GetMethodsFromSource(sourceAtCommit).ToList();
                         _logger.Debug($"[M2R]   Found {methods.Count()} method(s)");
                         int matchCount = 0;
 
@@ -1844,7 +1970,7 @@ namespace Scalpel.Enterprise
             return methodToReqs;
         }
 
-        private Dictionary<string, string[]> GetAllCommitFiles(IEnumerable<string> commitHashes)
+        private Dictionary<string, string[]> GetAllCommitFiles(RepoContext ctx, IEnumerable<string> commitHashes)
         {
             _logger.Info("🔍 [C2F] Starting GetAllCommitFiles...");
             var result = new Dictionary<string, string[]>();
@@ -1861,7 +1987,7 @@ namespace Scalpel.Enterprise
             foreach (var commitHash in commitList)
             {
                 _logger.Debug($"[C2F] Getting files for commit {commitHash.Substring(0, 8)}...");
-                var output = RunGitCommand($"show --pretty=format:%H --name-only {commitHash}");
+                var output = RunGitCommand(ctx.Path, "show", "--pretty=format:%H", "--name-only", commitHash);
 
                 if (string.IsNullOrWhiteSpace(output))
                 {
@@ -1905,7 +2031,7 @@ namespace Scalpel.Enterprise
         {
             Console.WriteLine(@"
 ╔═══════════════════════════════════════════════════════════════╗
-║                    ENTERPRISE SCALPEL                         ║
+║                       TRACE MATRIX                            ║
 ║            Requirement Traceability & Impact Analysis         ║
 ╚═══════════════════════════════════════════════════════════════╝
 

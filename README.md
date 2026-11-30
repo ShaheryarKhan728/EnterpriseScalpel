@@ -1,8 +1,8 @@
-# Enterprise Scalpel
+# Trace Matrix
 
 **Trace requirements through your codebase and actually understand what changed.**
 
-Enterprise Scalpel is a CLI + web tool I built to solve a very real problem:
+Trace Matrix (repository and binaries: `EnterpriseScalpel`) is a CLI + web tool I built to solve a very real problem:
 Figuring out what a requirement actually touched across a large codebase — especially when changes are spread across multiple commits, files, and branches.
 Instead of guessing, this tool goes through your git history, picks out requirement IDs from commits, and maps them to the exact files and methods that were affected.
 
@@ -24,7 +24,7 @@ I ran into this problem while working on enterprise systems. So I built somethin
 - Highlights:
   - high-risk files (touched by multiple requirements)
   - frequently changing areas (hotspots)
-- Generates reports in HTML, JSON, CSV, or Markdown
+- Generates reports in HTML, JSON, CSV, or Markdown (multi-repository HTML reports are grouped into one collapsible section per repository, riskiest first)
 - Can also run as a small web service with REST APIs
 
 ## Integration with Project Management Tools
@@ -119,7 +119,7 @@ dotnet run hotspots
 
 ### Repository URL Formats
 
-Enterprise Scalpel supports various repository URL formats with automatic branch detection:
+Trace Matrix supports various repository URL formats with automatic branch detection:
 
 #### GitHub Formats
 ```bash
@@ -156,7 +156,7 @@ git@github.com:org/repo.git
 
 ## Web Interface
 
-Enterprise Scalpel includes a web-based interface for analysis via REST API.
+Trace Matrix includes a web-based interface for analysis via REST API.
 
 ### Start Web Server
 ```bash
@@ -182,6 +182,49 @@ Request Body:
 
 Response: Generated report in requested format
 ```
+
+#### What will my change affect?
+Lists every requirement whose commits touched the files or methods you are about to change, i.e. what to retest.
+```
+POST /api/impact
+Content-Type: application/json
+
+{
+  "repositories": ["https://github.com/org/repo.git"],
+  "targets": ["PaymentService.cs", "Services/OrderService.cs::Refund", "::Checkout"],
+  "requirementPattern": "(?i)REQ-\\d+",   // optional
+  "pmPlatform": "clickup"                 // optional: adds task links
+}
+
+Response:
+{
+  "requirements": [{ "id": "REQ-12", "url": "https://..." }],
+  "targets": [{ "target": "PaymentService.cs",
+                "matches": [{ "file": "repo/src/PaymentService.cs", "method": null, "requirements": ["REQ-12"] }] }],
+  "unmatched": []
+}
+```
+A target can be a file name, a path ending (matched on folder boundaries), `File.cs::Method`, or `::Method` for that method in any file (method matching is C# only). Up to 20 targets per request.
+
+Requirement IDs may contain letters, digits, `.`, `_` and `-` (for example `REQ-1234` or `PSW-1234`).
+Set `requirementPattern` (or `RequirementPattern` in `scalpel.config.json`) to match your IDs, e.g. `(?i)\bPSW-\d+\b`.
+
+### Security and server settings
+
+The API runs git on the server, so it is locked down by default:
+
+- The server listens on `127.0.0.1` only. Set `SCALPEL_HOST=0.0.0.0` to accept remote connections (the Docker image does this). The API has no authentication, so only expose it on a trusted network.
+- Requests must use `Content-Type: application/json` and come from the same origin, which blocks cross-site requests from other web pages.
+- Only `https://` repository URLs are accepted by the API. Analysing local server paths needs `SCALPEL_ALLOW_LOCAL_REPOS=true`.
+- Cloned repositories are deleted after each request.
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `PORT` | `5001` (`5000` in Docker) | HTTP port |
+| `SCALPEL_HOST` | `127.0.0.1` | Bind address |
+| `SCALPEL_ALLOW_LOCAL_REPOS` | `false` | Allow local paths in API requests |
+| `SCALPEL_CLONE_TIMEOUT_SECONDS` | `300` | Maximum time for one `git clone` |
+| `SCALPEL_MAX_CONCURRENT_REPORTS` | `2` | Concurrent reports before the API returns 429 |
 
 ## How It Works
 
