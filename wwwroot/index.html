@@ -512,6 +512,171 @@
       color: #f87171;
     }
 
+    /* ---------------------------------------------------------------- Section menu */
+    html {
+      scroll-behavior: smooth;
+    }
+
+    /* Anchored sections stop below the sticky menu instead of under it */
+    #top, #howItWorks, #useCases, #impactSection, #routesSection, #demoSection {
+      scroll-margin-top: 4.5rem;
+    }
+
+    .skip-link {
+      position: absolute;
+      left: 1rem;
+      top: -3rem;
+      z-index: 200;
+      background: #0e7490;
+      color: #fff;
+      padding: 0.5rem 1rem;
+      border-radius: 6px;
+      text-decoration: none;
+      font-weight: 600;
+    }
+
+    .skip-link:focus {
+      top: 0.5rem;
+    }
+
+    .site-nav {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      background: rgba(15, 23, 42, 0.88);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border-bottom: 1px solid rgba(6, 182, 212, 0.18);
+    }
+
+    .site-nav-inner {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 0 2rem;
+      display: flex;
+      align-items: center;
+      gap: 1.5rem;
+      min-height: 3.5rem;
+    }
+
+    .site-nav-brand {
+      flex-shrink: 0;
+      font-weight: 700;
+      color: #e2e8f0;
+      text-decoration: none;
+      white-space: nowrap;
+    }
+
+    .site-nav-links {
+      list-style: none;
+      display: flex;
+      gap: 0.25rem;
+      margin-left: auto;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+
+    .site-nav-links::-webkit-scrollbar {
+      display: none;
+    }
+
+    .site-nav-links a {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.45rem 0.8rem;
+      border-radius: 999px;
+      color: #cbd5e1;
+      text-decoration: none;
+      font-size: 0.875rem;
+      font-weight: 500;
+      white-space: nowrap;
+      border: 1px solid transparent;
+      transition: background 0.2s ease, color 0.2s ease, border-color 0.2s ease;
+    }
+
+    .site-nav-links a:hover {
+      background: rgba(148, 163, 184, 0.1);
+      color: #e2e8f0;
+    }
+
+    .site-nav-links a[aria-current="true"] {
+      color: #fff;
+      background: rgba(6, 182, 212, 0.12);
+      border-color: var(--accent, rgba(6, 182, 212, 0.5));
+    }
+
+    .site-nav a:focus-visible {
+      outline: 3px solid #67e8f9;
+      outline-offset: 2px;
+    }
+
+    .nav-dot {
+      width: 0.5rem;
+      height: 0.5rem;
+      border-radius: 50%;
+      background: var(--accent);
+      flex-shrink: 0;
+    }
+
+    @media (max-width: 768px) {
+      .site-nav-inner {
+        padding: 0 1rem;
+        gap: 0.75rem;
+      }
+
+      .site-nav-brand {
+        display: none;
+      }
+
+      .site-nav-links {
+        margin-left: 0;
+        padding: 0.5rem 0;
+        /* fade the edge to hint that the row scrolls */
+        mask-image: linear-gradient(90deg, #000 85%, transparent);
+        -webkit-mask-image: linear-gradient(90deg, #000 85%, transparent);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+    }
+
+    /* ---------------------------------------------------------------- Feature accents */
+    .accent-impact { --accent: #fbbf24; }
+    .accent-endpoints { --accent: #34d399; }
+    .accent-report { --accent: #22d3ee; }
+
+    .card.feature {
+      position: relative;
+      border-top: 3px solid var(--accent);
+      background:
+        radial-gradient(120% 60% at 0% 0%, color-mix(in srgb, var(--accent) 7%, transparent), transparent 60%),
+        #1e293b;
+    }
+
+    .feature-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      font-size: 0.75rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--accent);
+      margin-bottom: 0.6rem;
+    }
+
+    .feature-eyebrow::before {
+      content: '';
+      width: 0.5rem;
+      height: 0.5rem;
+      border-radius: 50%;
+      background: var(--accent);
+    }
+
     /* Service endpoints */
     .routes-toolbar {
       display: flex;
@@ -1093,7 +1258,23 @@
   </style>
 </head>
 <body>
-  <header>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <!-- Section menu: stays visible while scrolling and highlights the current section -->
+  <nav class="site-nav" aria-label="Page sections">
+    <div class="site-nav-inner">
+      <a class="site-nav-brand" href="#top"><span aria-hidden="true">🔍</span> Trace Matrix</a>
+      <ul class="site-nav-links">
+        <li><a href="#howItWorks">How it works</a></li>
+        <li><a href="#useCases">Use cases</a></li>
+        <li><a href="#impactSection" class="accent-impact"><span class="nav-dot" aria-hidden="true"></span>Change impact</a></li>
+        <li><a href="#routesSection" class="accent-endpoints"><span class="nav-dot" aria-hidden="true"></span>Service endpoints</a></li>
+        <li><a href="#demoSection" class="accent-report"><span class="nav-dot" aria-hidden="true"></span>Traceability report</a></li>
+      </ul>
+    </div>
+  </nav>
+
+  <header id="top">
     <div class="header-content hero">
       <div class="hero-text">
       <div class="logo">
@@ -1121,9 +1302,9 @@
     </div>
   </header>
 
-  <main class="main-container">
+  <main class="main-container" id="main">
     <!-- How It Works -->
-    <section class="card how-it-works" aria-labelledby="howItWorksTitle">
+    <section class="card how-it-works" id="howItWorks" aria-labelledby="howItWorksTitle">
       <h2 id="howItWorksTitle">How it works</h2>
       <ol class="steps">
         <li>
@@ -1142,9 +1323,9 @@
     </section>
 
     <!-- Use Cases Section -->
-    <div class="card use-cases-section">
+    <section class="card use-cases-section" id="useCases" aria-labelledby="useCasesTitle">
       <div class="use-cases-header">
-        <h2>Why Choose Trace Matrix?</h2>
+        <h2 id="useCasesTitle">Why Choose Trace Matrix?</h2>
         <p>Bridge the gap between code and business requirements. Empower your teams with complete visibility into change impact.</p>
       </div>
 
@@ -1226,10 +1407,11 @@
           <span>Generate a sample report</span>
         </button>
       </div>
-    </div>
+    </section>
 
     <!-- Change Impact Checker -->
-    <section class="card impact-section" id="impactSection" aria-labelledby="impactTitle">
+    <section class="card impact-section feature accent-impact" id="impactSection" aria-labelledby="impactTitle">
+      <p class="feature-eyebrow">Feature · Change impact</p>
       <h2 id="impactTitle" class="impact-title">What will my change affect?</h2>
       <p class="impact-intro">Enter the files or methods you're about to change. You'll get every requirement that has touched them, which is the list to retest before release.</p>
 
@@ -1268,7 +1450,8 @@
     </section>
 
     <!-- Service Endpoints (API dependency map, phase 1) -->
-    <section class="card impact-section" id="routesSection" aria-labelledby="routesTitle">
+    <section class="card impact-section feature accent-endpoints" id="routesSection" aria-labelledby="routesTitle">
+      <p class="feature-eyebrow">Feature · Service endpoints</p>
       <h2 id="routesTitle" class="impact-title">Which endpoints does each service expose?</h2>
       <p class="impact-intro">Add the repositories of your services. Trace Matrix reads their C# source (controllers and minimal APIs) and lists every HTTP endpoint, service by service.</p>
 
@@ -1296,7 +1479,11 @@
     </section>
 
     <!-- Demo Form Section -->
-    <div class="card" id="demoSection">
+    <section class="card feature accent-report" id="demoSection" aria-labelledby="reportTitle">
+      <p class="feature-eyebrow">Feature · Traceability report</p>
+      <h2 id="reportTitle" class="impact-title">Generate a traceability report</h2>
+      <p class="impact-intro">See every requirement your commits mention, the files and methods each one changed, and which files are shared between requirements. Download it as HTML, JSON or CSV.</p>
+
       <form id="reportForm">
         <!-- Requirements Section -->
         <div class="form-section">
@@ -1382,7 +1569,7 @@
 
         <p class="note"><span><strong>Demo:</strong> Click "Generate a sample report" to see the tool in action on our own repository. Method-level tracing supports C# codebases.</span></p>
       </form>
-    </div>
+    </section>
   </main>
 
   <!-- Loader -->

@@ -380,3 +380,45 @@ form.addEventListener('submit', e => {
 
   generateReport(body, 'traceability-report');
 });
+
+// ---------------------------------------------------------------------------
+// Section menu: highlight the section currently in view
+// ---------------------------------------------------------------------------
+(function () {
+  const links = [...document.querySelectorAll('.site-nav-links a')];
+  const sections = links
+    .map(a => document.querySelector(a.getAttribute('href')))
+    .filter(Boolean);
+  if (!('IntersectionObserver' in window) || sections.length === 0) return;
+
+  function setCurrent(id) {
+    links.forEach(a => {
+      const current = a.getAttribute('href') === '#' + id;
+      if (current) {
+        a.setAttribute('aria-current', 'true');
+        // Keep the active item visible in the horizontally scrolling phone menu. Only the menu row
+        // is scrolled (not the page), so a smooth scroll started by a menu click is never interrupted.
+        const row = a.closest('.site-nav-links');
+        if (row && row.scrollWidth > row.clientWidth) {
+          const left = a.offsetLeft - row.offsetLeft;
+          if (left < row.scrollLeft || left + a.offsetWidth > row.scrollLeft + row.clientWidth) {
+            row.scrollLeft = Math.max(0, left - 16);
+          }
+        }
+      } else {
+        a.removeAttribute('aria-current');
+      }
+    });
+  }
+
+  const visible = new Map();
+  const observer = new IntersectionObserver(entries => {
+    entries.forEach(entry => visible.set(entry.target.id, entry.isIntersecting ? entry.intersectionRatio : 0));
+    // The topmost section that is meaningfully on screen wins
+    const current = sections.find(s => (visible.get(s.id) || 0) > 0);
+    if (current) setCurrent(current.id);
+    else links.forEach(a => a.removeAttribute('aria-current'));
+  }, { rootMargin: '-72px 0px -45% 0px', threshold: [0, 0.01] });
+
+  sections.forEach(s => observer.observe(s));
+})();
