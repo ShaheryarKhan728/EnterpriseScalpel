@@ -512,6 +512,247 @@
       color: #f87171;
     }
 
+    /* Service endpoints */
+    .routes-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.75rem;
+      margin-bottom: 1rem;
+    }
+
+    .routes-toolbar input[type="search"] {
+      flex: 1 1 220px;
+      min-width: 0;
+      padding: 0.6rem 0.8rem;
+      border: 1.5px solid #334155;
+      border-radius: 8px;
+      background: #0f172a;
+      color: #e2e8f0;
+      font: inherit;
+      font-size: 0.9rem;
+    }
+
+    .routes-toolbar input[type="search"]:focus {
+      outline: none;
+      border-color: #06b6d4;
+      box-shadow: 0 0 0 3px rgba(6, 182, 212, 0.15);
+    }
+
+    .routes-toolbar .btn-small {
+      background: transparent;
+      color: #cbd5e1;
+      border: 1px solid rgba(6, 182, 212, 0.35);
+      box-shadow: none;
+      padding: 0.45rem 0.85rem;
+      font-size: 0.8rem;
+      font-weight: 500;
+      width: auto;
+    }
+
+    .routes-toolbar .btn-small:hover {
+      background: rgba(6, 182, 212, 0.12);
+      box-shadow: none;
+      transform: none;
+    }
+
+    .routes-summary {
+      font-size: 1.05rem;
+      font-weight: 600;
+      color: #e2e8f0;
+      margin-bottom: 1rem;
+    }
+
+    details.service-group {
+      border: 1px solid rgba(6, 182, 212, 0.2);
+      border-radius: 10px;
+      margin-bottom: 1rem;
+      overflow: hidden;
+    }
+
+    details.service-group > summary {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.4rem 1rem;
+      padding: 0.85rem 1.1rem;
+      background: rgba(6, 182, 212, 0.07);
+    }
+
+    details.service-group > summary::-webkit-details-marker {
+      display: none;
+    }
+
+    details.service-group > summary::before {
+      content: '\25B8';
+      color: #67e8f9;
+      transition: transform 0.2s ease;
+    }
+
+    details.service-group[open] > summary::before {
+      transform: rotate(90deg);
+    }
+
+    details.service-group > summary:focus-visible {
+      outline: 3px solid #67e8f9;
+      outline-offset: -3px;
+    }
+
+    .service-name {
+      font-weight: 700;
+      color: #e2e8f0;
+    }
+
+    .service-stats {
+      color: #94a3b8;
+      font-size: 0.85rem;
+    }
+
+    .endpoints-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.875rem;
+    }
+
+    .endpoints-table th {
+      text-align: left;
+      font-size: 0.75rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #94a3b8;
+      padding: 0.6rem 1.1rem;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.15);
+    }
+
+    .endpoints-table td {
+      padding: 0.6rem 1.1rem;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.08);
+      vertical-align: top;
+      color: #cbd5e1;
+    }
+
+    .endpoints-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    .endpoints-table td:first-child,
+    .endpoints-table th:first-child {
+      width: 1%;
+      white-space: nowrap;
+    }
+
+    .endpoints-table .route {
+      width: 45%;
+      font-family: 'Space Mono', ui-monospace, monospace;
+      color: #e2e8f0;
+      overflow-wrap: break-word;
+    }
+
+    .endpoints-table .source {
+      font-family: 'Space Mono', ui-monospace, monospace;
+      font-size: 0.75rem;
+      color: #94a3b8;
+      margin-top: 0.2rem;
+      overflow-wrap: anywhere;
+    }
+
+    .method-pill {
+      display: inline-block;
+      min-width: 4.2rem;
+      text-align: center;
+      font-family: 'Space Mono', ui-monospace, monospace;
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 0.15rem 0.45rem;
+      border-radius: 5px;
+      border: 1px solid currentColor;
+    }
+
+    .method-GET { color: #34d399; }
+    .method-POST { color: #60a5fa; }
+    .method-PUT { color: #fbbf24; }
+    .method-PATCH { color: #c084fc; }
+    .method-DELETE { color: #f87171; }
+    .method-ANY, .method-HEAD, .method-OPTIONS { color: #94a3b8; }
+
+    .kind-tag {
+      font-size: 0.72rem;
+      color: #94a3b8;
+      white-space: nowrap;
+    }
+
+    .routes-warnings {
+      margin-top: 1.5rem;
+      border: 1px solid rgba(251, 191, 36, 0.35);
+      border-radius: 10px;
+      padding: 1rem 1.1rem;
+      background: rgba(251, 191, 36, 0.05);
+    }
+
+    .routes-warnings h3 {
+      font-size: 0.9rem;
+      color: #fbbf24;
+      margin-bottom: 0.5rem;
+    }
+
+    .routes-warnings p {
+      font-size: 0.85rem;
+      color: #94a3b8;
+      margin-bottom: 0.75rem;
+    }
+
+    .routes-warnings ul {
+      list-style: none;
+      display: grid;
+      gap: 0.5rem;
+      font-size: 0.85rem;
+      color: #cbd5e1;
+    }
+
+    .routes-warnings code {
+      font-family: 'Space Mono', ui-monospace, monospace;
+      font-size: 0.78rem;
+      color: #e2e8f0;
+      overflow-wrap: anywhere;
+    }
+
+    .routes-empty {
+      color: #94a3b8;
+      font-size: 0.9rem;
+      padding: 0.75rem 1.1rem;
+    }
+
+    /* Phones: each endpoint becomes a stacked block */
+    @media (max-width: 640px) {
+      .endpoints-table thead {
+        display: none;
+      }
+
+      .endpoints-table tr {
+        display: grid;
+        grid-template-columns: auto 1fr;
+        gap: 0.3rem 0.75rem;
+        padding: 0.75rem 1rem;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+      }
+
+      .endpoints-table td {
+        padding: 0;
+        border: none;
+      }
+
+      .endpoints-table td.handler {
+        grid-column: 1 / -1;
+      }
+
+      .endpoints-table .route {
+        width: auto;
+      }
+    }
+
     /* How it works */
     .how-it-works {
       margin-bottom: 2rem;
@@ -1024,6 +1265,34 @@
       </form>
 
       <div id="impactResults" class="impact-results" aria-live="polite"></div>
+    </section>
+
+    <!-- Service Endpoints (API dependency map, phase 1) -->
+    <section class="card impact-section" id="routesSection" aria-labelledby="routesTitle">
+      <h2 id="routesTitle" class="impact-title">Which endpoints does each service expose?</h2>
+      <p class="impact-intro">Add the repositories of your services. Trace Matrix reads their C# source (controllers and minimal APIs) and lists every HTTP endpoint, service by service.</p>
+
+      <form id="routesForm">
+        <div class="form-group">
+          <label for="routesRepos">
+            <span class="label-text">Repository URL(s)</span>
+            <span class="label-hint">(required)</span>
+          </label>
+          <textarea id="routesRepos" required aria-describedby="routesReposHelp" placeholder="https://github.com/org/orders-service&#10;https://github.com/org/billing-service"></textarea>
+          <div class="helper-text" id="routesReposHelp">Public https:// Git URLs, one per line. Each repository is treated as one service.</div>
+        </div>
+
+        <div class="actions">
+          <button id="routesSubmit" type="submit">
+            <span>Map endpoints</span>
+          </button>
+          <button id="routesSample" type="button" class="btn-sample">
+            <span>Try it on the sample repo</span>
+          </button>
+        </div>
+      </form>
+
+      <div id="routesResults" class="impact-results" aria-live="polite"></div>
     </section>
 
     <!-- Demo Form Section -->

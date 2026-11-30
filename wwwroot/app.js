@@ -11,7 +11,7 @@ const SAMPLE_REQUEST = {
 const statusEl = document.getElementById('status');
 const loaderEl = document.getElementById('loaderContainer');
 const form = document.getElementById('reportForm');
-const allActionButtons = () => document.querySelectorAll('#generate, .js-sample-report, #impactSubmit, #impactSample');
+const allActionButtons = () => document.querySelectorAll('#generate, .js-sample-report, #impactSubmit, #impactSample, #routesSubmit, #routesSample');
 
 function setStatus(type, message) {
   statusEl.classList.remove('loading', 'success', 'error');
@@ -20,7 +20,11 @@ function setStatus(type, message) {
 }
 
 // One busy state for every action: full-screen loader + all action buttons disabled.
-function setBusy(busy) {
+function setBusy(busy, title = 'Generating Report...', subtitle = 'Analyzing your repository') {
+  if (busy) {
+    loaderEl.querySelector('.loader-text').textContent = title;
+    loaderEl.querySelector('.loader-subtext').textContent = subtitle;
+  }
   loaderEl.classList.toggle('active', busy);
   loaderEl.setAttribute('aria-hidden', busy ? 'false' : 'true');
   document.body.setAttribute('aria-busy', busy ? 'true' : 'false');
@@ -144,7 +148,7 @@ function renderImpact(data) {
 }
 
 async function runImpact(body) {
-  setBusy(true);
+  setBusy(true, 'Checking impact...', 'Finding requirements that touched your changes');
   impactResults.replaceChildren(el('p', 'impact-detail', 'Checking…'));
   try {
     const res = await fetch('/api/impact', {
@@ -180,6 +184,184 @@ document.getElementById('impactSample').addEventListener('click', () => {
   document.getElementById('impactRepos').value = SAMPLE_REQUEST.repositories[0];
   document.getElementById('impactTargets').value = SAMPLE_IMPACT_TARGET;
   runImpact({ repositories: SAMPLE_REQUEST.repositories, targets: [SAMPLE_IMPACT_TARGET] });
+});
+
+// ---------------------------------------------------------------------------
+// "Which endpoints does each service expose?" (API dependency map, phase 1)
+// ---------------------------------------------------------------------------
+const routesForm = document.getElementById('routesForm');
+const routesResults = document.getElementById('routesResults');
+let lastRoutesResult = null;
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+function endpointRow(e) {
+  const row = el('tr');
+  row.dataset.search = `${e.httpMethod} ${e.route} ${e.handler} ${e.file}`.toLowerCase();
+
+  const methodCell = el('td');
+  methodCell.appendChild(el('span', `method-pill method-${e.httpMethod}`, e.httpMethod));
+  row.appendChild(methodCell);
+  row.appendChild(el('td', 'route', e.route));
+
+  // Handler on top, source file:line underneath, so the route column gets the width it needs
+  const handlerCell = el('td', 'handler');
+  const handler = el('div', null, e.handler + ' ');
+  handler.appendChild(el('span', 'kind-tag', `(${e.kind})`));
+  handlerCell.appendChild(handler);
+  handlerCell.appendChild(el('div', 'source', `${e.file}:${e.line}`));
+  row.appendChild(handlerCell);
+  return row;
+}
+
+function serviceGroup(service) {
+  const details = el('details', 'service-group');
+  details.open = true;
+  const summary = el('summary');
+  summary.appendChild(el('span', 'service-name', service.service));
+  const stats = el('span', 'service-stats', plural(service.endpoints.length, 'endpoint'));
+  summary.appendChild(stats);
+  details.appendChild(summary);
+
+  if (service.endpoints.length === 0) {
+    details.appendChild(el('p', 'routes-empty', 'No HTTP endpoints found in this repository.'));
+    return details;
+  }
+
+  const table = el('table', 'endpoints-table');
+  const head = el('thead');
+  const headRow = el('tr');
+  ['Method', 'Route', 'Handler / source'].forEach(h => {
+    const th = el('th', null, h);
+    th.scope = 'col';
+    headRow.appendChild(th);
+  });
+  head.appendChild(headRow);
+  table.appendChild(head);
+
+  const body = el('tbody');
+  service.endpoints.forEach(e => body.appendChild(endpointRow(e)));
+  table.appendChild(body);
+  details.appendChild(table);
+  details.appendChild(el('p', 'routes-empty no-match', 'No endpoints match the filter.'));
+  details.querySelector('.no-match').hidden = true;
+  return details;
+}
+
+// Filters rows in every service; services with no visible rows show a short note.
+function applyRoutesFilter(text) {
+  const q = text.trim().toLowerCase();
+  let visible = 0;
+  routesResults.querySelectorAll('details.service-group').forEach(group => {
+    const rows = group.querySelectorAll('tbody tr');
+    let groupVisible = 0;
+    rows.forEach(row => {
+      const show = q === '' || row.dataset.search.includes(q);
+      row.hidden = !show;
+      if (show) groupVisible++;
+    });
+    visible += groupVisible;
+    const note = group.querySelector('.no-match');
+    if (note) note.hidden = rows.length === 0 || groupVisible > 0;
+    const stats = group.querySelector('.service-stats');
+    if (stats && rows.length > 0) {
+      stats.textContent = q === '' ? plural(rows.length, 'endpoint') : `${groupVisible} of ${plural(rows.length, 'endpoint')}`;
+    }
+  });
+  const counter = document.getElementById('routesFilterCount');
+  if (counter) counter.textContent = q === '' ? '' : `${visible} shown`;
+}
+
+function renderRoutes(data) {
+  lastRoutesResult = data;
+  routesResults.replaceChildren();
+
+  const total = data.services.reduce((n, s) => n + s.endpoints.length, 0);
+  routesResults.appendChild(el('p', 'routes-summary',
+    `${plural(total, 'endpoint')} across ${plural(data.services.length, 'service')}` +
+    (data.warnings.length ? ` · ${plural(data.warnings.length, 'route')} could not be resolved` : '')));
+
+  if (data.services.length === 0) {
+    routesResults.appendChild(el('p', 'impact-detail', 'No repositories could be read. Check the URLs and try again.'));
+    return;
+  }
+
+  const toolbar = el('div', 'routes-toolbar');
+  const label = el('label', 'visually-hidden', 'Filter endpoints');
+  label.htmlFor = 'routesFilter';
+  const filter = el('input');
+  filter.type = 'search';
+  filter.id = 'routesFilter';
+  filter.placeholder = 'Filter by route, method or handler…';
+  filter.addEventListener('input', () => applyRoutesFilter(filter.value));
+  const counter = el('span', 'service-stats');
+  counter.id = 'routesFilterCount';
+  counter.setAttribute('aria-live', 'polite');
+
+  const expand = el('button', 'btn-small', 'Expand all');
+  expand.type = 'button';
+  expand.addEventListener('click', () => routesResults.querySelectorAll('details.service-group').forEach(d => { d.open = true; }));
+  const collapse = el('button', 'btn-small', 'Collapse all');
+  collapse.type = 'button';
+  collapse.addEventListener('click', () => routesResults.querySelectorAll('details.service-group').forEach(d => { d.open = false; }));
+  const download = el('button', 'btn-small', 'Download JSON');
+  download.type = 'button';
+  download.addEventListener('click', () => {
+    downloadBlob(new Blob([JSON.stringify(lastRoutesResult, null, 2)], { type: 'application/json' }), 'api-endpoints.json');
+  });
+
+  [label, filter, counter, expand, collapse, download].forEach(n => toolbar.appendChild(n));
+  routesResults.appendChild(toolbar);
+
+  data.services.forEach(s => routesResults.appendChild(serviceGroup(s)));
+
+  if (data.warnings.length > 0) {
+    const box = el('div', 'routes-warnings');
+    box.appendChild(el('h3', null, `Could not be resolved (${data.warnings.length})`));
+    box.appendChild(el('p', null, 'These look like endpoints, but their route comes from a value that is only known at runtime (configuration, a database, …). Check them by hand.'));
+    const list = el('ul');
+    data.warnings.forEach(w => {
+      const item = el('li');
+      item.appendChild(el('code', null, `${w.service} · ${w.file}:${w.line}`));
+      item.appendChild(document.createTextNode(' ' + w.message));
+      list.appendChild(item);
+    });
+    box.appendChild(list);
+    routesResults.appendChild(box);
+  }
+}
+
+async function runRoutes(repositories) {
+  setBusy(true, 'Mapping endpoints...', 'Reading controllers and minimal APIs');
+  routesResults.replaceChildren(el('p', 'impact-detail', 'Reading service source code…'));
+  try {
+    const res = await fetch('/api/routes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repositories })
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      routesResults.replaceChildren(el('p', 'impact-error', 'Error: ' + text.substring(0, 200)));
+      return;
+    }
+    renderRoutes(await res.json());
+  } catch (err) {
+    routesResults.replaceChildren(el('p', 'impact-error', 'Error: ' + err.message));
+  } finally {
+    setBusy(false);
+    routesResults.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+}
+
+routesForm.addEventListener('submit', e => {
+  e.preventDefault();
+  runRoutes(splitList(document.getElementById('routesRepos').value.trim()));
+});
+
+document.getElementById('routesSample').addEventListener('click', () => {
+  document.getElementById('routesRepos').value = SAMPLE_REQUEST.repositories[0];
+  runRoutes(SAMPLE_REQUEST.repositories);
 });
 
 // Handle the form's submit event (not the button click) so the browser never

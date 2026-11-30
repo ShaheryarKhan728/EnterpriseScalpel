@@ -127,6 +127,8 @@ dotnet run routes --repos https://github.com/org/orders-service,https://github.c
 
 Prints each service's endpoints (method, route, handler, file and line) and writes `scalpel-reports/api-endpoints.json`. Remote repositories are cloned shallowly (latest commit only).
 
+The same view is available in the web UI under **"Which endpoints does each service expose?"**: one collapsible section per service, a filter by route, method or handler, a list of routes that could not be resolved, and a JSON download.
+
 What is recognised:
 - **Controllers:** `[Route]`, `[HttpGet]`/`[HttpPost]`/…, `[AcceptVerbs]`, the `[controller]`, `[action]` and `[area]` tokens, `[ActionName]`, `[NonAction]`, absolute (`/` or `~/`) action routes, and routes and actions inherited from base controllers.
 - **Conventional routing:** `MapControllerRoute` and `MapDefaultControllerRoute` for controllers without route attributes.
