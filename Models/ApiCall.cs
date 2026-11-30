@@ -31,7 +31,11 @@ namespace Scalpel.Enterprise
         string File,
         int Line,
         string Resolution,
-        string? Note);
+        string? Note)
+    {
+        /// <summary>The .NET project (folder with a .csproj) the call is made from, when known.</summary>
+        public string? Project { get; init; }
+    }
 
     public static class CallResolution
     {
@@ -44,5 +48,51 @@ namespace Scalpel.Enterprise
     public sealed record ServiceApiMap(string Service, IReadOnlyList<ApiEndpoint> Endpoints, IReadOnlyList<ApiCall> Calls);
 
     /// <summary>API map for several services. Warnings are endpoints whose route could not be resolved.</summary>
-    public sealed record ApiMapResult(IReadOnlyList<ServiceApiMap> Services, IReadOnlyList<RouteWarning> Warnings);
+    public sealed record ApiMapResult(IReadOnlyList<ServiceApiMap> Services, IReadOnlyList<RouteWarning> Warnings)
+    {
+        /// <summary>Calls matched to the endpoints they reach (phase 3).</summary>
+        public ApiDependencyGraph? Graph { get; init; }
+    }
+
+    public static class MatchConfidence
+    {
+        /// <summary>The call's base address names the service, and the route matches there.</summary>
+        public const string Exact = "exact";
+        /// <summary>The route matches, but the target service is inferred from the path alone.</summary>
+        public const string Probable = "probable";
+    }
+
+    public static class UnmatchedReason
+    {
+        public const string Unresolved = "unresolved";
+        public const string NoEndpoint = "no-endpoint";
+        public const string External = "external";
+    }
+
+    /// <summary>
+    /// A node in the dependency graph: a service (repository), or one project of a repository that
+    /// contains several projects with endpoints or calls (e.g. "eShop/Catalog.API").
+    /// </summary>
+    public sealed record ApiGraphNode(string Id, string Service, string? Project, string Label, int Endpoints, int Calls);
+
+    /// <summary>One outgoing call matched to the endpoint it reaches.</summary>
+    public sealed record ApiDependency(
+        string From,
+        string To,
+        string Confidence,
+        string Reason,
+        ApiCall Call,
+        ApiEndpoint Endpoint);
+
+    /// <summary>A call that could not be connected to an analysed endpoint, and why.</summary>
+    public sealed record UnmatchedCall(string From, string Category, string Reason, ApiCall Call);
+
+    /// <summary>Calls from one node to another, aggregated.</summary>
+    public sealed record ApiGraphEdge(string From, string To, int Calls, int Exact, int Probable, IReadOnlyList<string> Routes);
+
+    public sealed record ApiDependencyGraph(
+        IReadOnlyList<ApiGraphNode> Nodes,
+        IReadOnlyList<ApiGraphEdge> Edges,
+        IReadOnlyList<ApiDependency> Dependencies,
+        IReadOnlyList<UnmatchedCall> Unmatched);
 }

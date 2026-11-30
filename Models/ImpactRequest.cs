@@ -22,5 +22,15 @@ namespace Scalpel.Enterprise
     public sealed record ImpactResponse(
         IReadOnlyList<ImpactRequirement> Requirements,
         IReadOnlyList<ImpactTargetResult> Targets,
-        IReadOnlyList<string> Unmatched);
+        IReadOnlyList<string> Unmatched)
+    {
+        /// <summary>Endpoints declared in the changed files/methods, and the services that call them (API map).</summary>
+        public IReadOnlyList<ImpactConsumer> Consumers { get; init; } = Array.Empty<ImpactConsumer>();
+    }
+
+    /// <summary>A place in another service (or project) that calls a changed endpoint.</summary>
+    public sealed record ImpactCaller(string From, string Caller, string File, int Line, string Confidence);
+
+    /// <summary>An endpoint in the changed code and everyone that calls it.</summary>
+    public sealed record ImpactConsumer(string Target, string Endpoint, string Node, string Handler, string File, int Line, IReadOnlyList<ImpactCaller> Callers);
 }

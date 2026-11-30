@@ -145,6 +145,51 @@ function renderImpact(data) {
       'Not found: ' + data.unmatched.join(', ') +
       '. Check the spelling, or no commit with a requirement ID has changed it yet.'));
   }
+
+  renderConsumers(data.consumers || []);
+}
+
+/** Endpoints in the changed code and the services that call them (from the API map). */
+function renderConsumers(consumers) {
+  if (consumers.length === 0) return;
+
+  const box = el('div', 'impact-consumers');
+  const callerCount = consumers.reduce((n, c) => n + c.callers.length, 0);
+  box.appendChild(el('h3', null, callerCount > 0
+    ? `Called from other services (${plural(callerCount, 'call site')})`
+    : 'Endpoints in this code'));
+  box.appendChild(el('p', 'impact-detail', callerCount > 0
+    ? 'Your change touches these HTTP endpoints. Retest the callers too.'
+    : 'Your change touches these HTTP endpoints. None of the analysed services call them; add the repositories of the services that might.'));
+
+  const list = el('ul', 'consumer-list');
+  consumers.forEach(c => {
+    const item = el('li');
+    const head = el('div', 'consumer-endpoint');
+    const [method, ...route] = c.endpoint.split(' ');
+    head.appendChild(el('span', `method-pill method-${method}`, method));
+    head.appendChild(el('code', null, ' ' + route.join(' ')));
+    head.appendChild(el('span', 'kind-tag', ` in ${c.node} · ${c.handler} (${c.file}:${c.line})`));
+    item.appendChild(head);
+
+    if (c.callers.length === 0) {
+      item.appendChild(el('div', 'impact-detail', 'No calls found from the analysed services.'));
+    } else {
+      const callers = el('ul', 'consumer-callers');
+      c.callers.forEach(caller => {
+        const li = el('li');
+        li.appendChild(el('strong', null, caller.from));
+        li.appendChild(document.createTextNode(` · ${caller.caller} `));
+        li.appendChild(el('span', 'source', `(${caller.file}:${caller.line})`));
+        li.appendChild(el('span', `confidence confidence-${caller.confidence}`, caller.confidence === 'exact' ? 'Exact' : 'Probable'));
+        callers.appendChild(li);
+      });
+      item.appendChild(callers);
+    }
+    list.appendChild(item);
+  });
+  box.appendChild(list);
+  impactResults.appendChild(box);
 }
 
 async function runImpact(body) {
@@ -413,6 +458,208 @@ function buildTabs(definitions, onChange) {
   return { tablist, panels };
 }
 
+// ---------------------------------------------------------------------------
+// Dependencies (phase 3): graph diagram, links table and calls that could not be connected
+// ---------------------------------------------------------------------------
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function svgEl(tag, attrs, text) {
+  const node = document.createElementNS(SVG_NS, tag);
+  Object.entries(attrs || {}).forEach(([k, v]) => node.setAttribute(k, v));
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+/**
+ * Layered layout: callers on the left, the services they call to the right. A node's column is the
+ * length of the longest chain of callers leading to it (cycles are cut).
+ */
+function layoutGraph(nodes, edges) {
+  const incoming = new Map(nodes.map(n => [n.id, []]));
+  edges.forEach(e => incoming.get(e.to)?.push(e.from));
+  const column = new Map();
+  function depth(id, seen) {
+    if (column.has(id)) return column.get(id);
+    if (seen.has(id)) return 0; // cycle
+    seen.add(id);
+    const d = Math.max(0, ...(incoming.get(id) || []).map(p => depth(p, seen) + 1));
+    seen.delete(id);
+    column.set(id, d);
+    return d;
+  }
+  nodes.forEach(n => depth(n.id, new Set()));
+  const columns = [];
+  nodes.forEach(n => { (columns[column.get(n.id)] ||= []).push(n); });
+  columns.forEach(c => c.sort((a, b) => a.label.localeCompare(b.label)));
+  return columns.filter(Boolean);
+}
+
+function buildGraphSvg(graph, onNodeClick) {
+  const connected = new Set(graph.edges.flatMap(e => [e.from, e.to]));
+  const nodes = graph.nodes.filter(n => connected.has(n.id));
+  const columns = layoutGraph(nodes, graph.edges);
+
+  const W = 210, H = 48, GAP_X = 120, GAP_Y = 26, PAD = 16;
+  const tallest = Math.max(...columns.map(c => c.length));
+  const width = PAD * 2 + columns.length * W + (columns.length - 1) * GAP_X;
+  const height = PAD * 2 + tallest * H + (tallest - 1) * GAP_Y;
+  const pos = new Map();
+  columns.forEach((col, ci) => {
+    const offset = (tallest - col.length) * (H + GAP_Y) / 2;
+    col.forEach((n, ri) => pos.set(n.id, { x: PAD + ci * (W + GAP_X), y: PAD + offset + ri * (H + GAP_Y) }));
+  });
+
+  const svg = svgEl('svg', {
+    viewBox: `0 0 ${width} ${height}`, class: 'dep-graph', role: 'img',
+    // Scale down to fit wide screens, but not below a readable size (then the box scrolls)
+    style: `width: 100%; max-width: ${width}px; min-width: ${Math.min(width, 560)}px;`,
+    'aria-label': `Dependency graph: ${plural(nodes.length, 'service')}, ${plural(graph.edges.length, 'link')}. The table below lists the same links.`
+  });
+  const defs = svgEl('defs');
+  [['exact', '#34d399'], ['probable', '#fbbf24']].forEach(([id, color]) => {
+    const marker = svgEl('marker', { id: `arrow-${id}`, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse' });
+    marker.appendChild(svgEl('path', { d: 'M 0 0 L 10 5 L 0 10 z', fill: color }));
+    defs.appendChild(marker);
+  });
+  svg.appendChild(defs);
+
+  const maxCalls = Math.max(...graph.edges.map(e => e.calls));
+  graph.edges.forEach(e => {
+    const a = pos.get(e.from), b = pos.get(e.to);
+    if (!a || !b) return;
+    const kind = e.exact > 0 ? 'exact' : 'probable';
+    const x1 = a.x + W, y1 = a.y + H / 2, x2 = b.x, y2 = b.y + H / 2;
+    // Backward links (callee in an earlier column) curve around the outside
+    const bend = x2 > x1 ? (x2 - x1) / 2 : 80;
+    const d = x2 > x1
+      ? `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`
+      : `M ${x1} ${y1} C ${x1 + bend} ${y1 - 60}, ${x2 - bend} ${y2 - 60}, ${x2} ${y2}`;
+    const path = svgEl('path', {
+      d, class: `dep-edge dep-edge-${kind}`, 'marker-end': `url(#arrow-${kind})`,
+      'stroke-width': (1.5 + 2.5 * (e.calls / maxCalls)).toFixed(1)
+    });
+    path.appendChild(svgEl('title', {}, `${e.calls} call(s): ${e.exact} exact, ${e.probable} probable\n${e.routes.join('\n')}`));
+    svg.appendChild(path);
+  });
+
+  nodes.forEach(n => {
+    const p = pos.get(n.id);
+    const group = svgEl('g', { class: 'dep-node', transform: `translate(${p.x} ${p.y})`, tabindex: 0, role: 'button',
+      'aria-label': `Show the links of ${n.label}` });
+    group.appendChild(svgEl('rect', { width: W, height: H, rx: 10 }));
+    const name = n.project || n.service;
+    group.appendChild(svgEl('text', { x: 12, y: 20, class: 'dep-node-name' }, name.length > 26 ? name.slice(0, 25) + '…' : name));
+    group.appendChild(svgEl('text', { x: 12, y: 37, class: 'dep-node-meta' },
+      (n.project ? n.service + ' · ' : '') + `${n.endpoints} endpoints · ${n.calls} calls`));
+    group.appendChild(svgEl('title', {}, n.label));
+    const activate = () => onNodeClick(n);
+    group.addEventListener('click', activate);
+    group.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); activate(); } });
+    svg.appendChild(group);
+  });
+
+  return { svg, isolated: graph.nodes.filter(n => !connected.has(n.id)) };
+}
+
+function dependencyRow(d, labels) {
+  const row = el('tr');
+  row.dataset.search = `${labels(d.from)} ${labels(d.to)} ${d.call.httpMethod} ${d.call.path} ${d.endpoint.route} ${d.call.caller} ${d.call.file} ${d.endpoint.handler} ${d.confidence}`.toLowerCase();
+
+  const methodCell = el('td');
+  methodCell.appendChild(el('span', `method-pill method-${d.endpoint.httpMethod}`, d.endpoint.httpMethod));
+  row.appendChild(methodCell);
+
+  const routeCell = el('td', 'route', d.endpoint.route);
+  routeCell.appendChild(el('div', 'source', `${d.endpoint.handler} (${d.endpoint.file}:${d.endpoint.line})`));
+  row.appendChild(routeCell);
+
+  const confidenceCell = el('td', 'target');
+  confidenceCell.appendChild(el('div', `confidence confidence-${d.confidence}`, d.confidence === 'exact' ? 'Exact' : 'Probable'));
+  confidenceCell.appendChild(el('div', 'call-note', d.reason));
+  row.appendChild(confidenceCell);
+
+  const callerCell = el('td', 'handler');
+  callerCell.appendChild(el('div', null, d.call.caller));
+  callerCell.appendChild(el('div', 'source', `${d.call.file}:${d.call.line}`));
+  row.appendChild(callerCell);
+  return row;
+}
+
+function renderDependencies(panel, graph) {
+  const labelOf = new Map(graph.nodes.map(n => [n.id, n.label]));
+  const labels = id => labelOf.get(id) || id;
+  const filterBox = () => document.getElementById('routesFilter');
+
+  if (graph.edges.length === 0) {
+    panel.appendChild(el('p', 'routes-empty', graph.dependencies.length > 0
+      ? 'Calls were matched, but only within the same service. Add the repositories of the services they call to see links between them.'
+      : 'No calls between the analysed services were found. Add every service that calls or is called to see their links.'));
+  } else {
+    panel.appendChild(el('p', 'panel-intro',
+      'Who calls whom. Solid arrows have at least one exact match (the base address names the service); dashed arrows are matched on the path only. Click a service to filter the links below.'));
+    const { svg, isolated } = buildGraphSvg(graph, node => {
+      const f = filterBox();
+      f.value = node.project || node.service;
+      f.dispatchEvent(new Event('input'));
+      panel.querySelector('.dep-groups')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+    const scroller = el('div', 'dep-graph-scroll');
+    scroller.appendChild(svg);
+    panel.appendChild(scroller);
+    if (isolated.length > 0) {
+      panel.appendChild(el('p', 'panel-intro', `Not connected to the others: ${isolated.map(n => n.label).join(', ')}.`));
+    }
+  }
+
+  const groups = el('div', 'dep-groups');
+  graph.edges.forEach(edge => {
+    const details = el('details', 'service-group');
+    details.open = true;
+    details.dataset.noun = 'call';
+    const summary = el('summary');
+    summary.appendChild(el('span', 'service-name', `${labels(edge.from)} → ${labels(edge.to)}`));
+    const stats = el('span', 'service-stats', `${plural(edge.calls, 'call')} · ${edge.exact} exact · ${edge.probable} probable`);
+    stats.dataset.full = stats.textContent;
+    summary.appendChild(stats);
+    details.appendChild(summary);
+
+    const table = tableWithHeader('endpoints-table calls-table', ['Method', 'Endpoint', 'Match', 'Caller / source']);
+    const body = el('tbody');
+    graph.dependencies.filter(d => d.from === edge.from && d.to === edge.to).forEach(d => body.appendChild(dependencyRow(d, labels)));
+    table.appendChild(body);
+    details.appendChild(table);
+    const note = el('p', 'routes-empty no-match', 'No calls match the filter.');
+    note.hidden = true;
+    details.appendChild(note);
+    groups.appendChild(details);
+  });
+  panel.appendChild(groups);
+
+  if (graph.unmatched.length > 0) {
+    const box = el('div', 'routes-warnings');
+    box.appendChild(el('h3', null, `Calls not connected to an analysed endpoint (${graph.unmatched.length})`));
+    const titles = {
+      unresolved: 'URL only known at runtime',
+      'no-endpoint': 'No matching endpoint in the analysed services',
+      external: 'External APIs'
+    };
+    ['no-endpoint', 'external', 'unresolved'].forEach(category => {
+      const items = graph.unmatched.filter(u => u.category === category);
+      if (items.length === 0) return;
+      box.appendChild(el('p', null, `${titles[category]} (${items.length})`));
+      const list = el('ul');
+      items.forEach(u => {
+        const item = el('li');
+        item.appendChild(el('code', null, `${labels(u.from)} · ${u.call.httpMethod} ${u.call.path || '(URL unknown)'} · ${u.call.file}:${u.call.line}`));
+        item.appendChild(document.createTextNode(' ' + u.reason));
+        list.appendChild(item);
+      });
+      box.appendChild(list);
+    });
+    panel.appendChild(box);
+  }
+}
+
 function renderApiMap(data) {
   lastRoutesResult = data;
   routesResults.replaceChildren();
@@ -421,6 +668,7 @@ function renderApiMap(data) {
   const callCount = data.services.reduce((n, s) => n + s.calls.length, 0);
   routesResults.appendChild(el('p', 'routes-summary',
     `${plural(endpointCount, 'endpoint')} and ${plural(callCount, 'outgoing call')} across ${plural(data.services.length, 'service')}` +
+    (data.graph ? ` · ${plural(data.graph.edges.length, 'dependency link')}` : '') +
     (data.warnings.length ? ` · ${plural(data.warnings.length, 'route')} could not be resolved` : '')));
 
   if (data.services.length === 0) {
@@ -453,7 +701,13 @@ function renderApiMap(data) {
     downloadBlob(new Blob([JSON.stringify(lastRoutesResult, null, 2)], { type: 'application/json' }), 'api-map.json');
   });
 
+  const graph = data.graph || { nodes: [], edges: [], dependencies: [], unmatched: [] };
   const { tablist, panels } = buildTabs([
+    {
+      id: 'dependencies',
+      label: `Dependencies (${graph.edges.length})`,
+      render: panel => renderDependencies(panel, graph)
+    },
     {
       id: 'endpoints',
       label: `Endpoints (${endpointCount})`,

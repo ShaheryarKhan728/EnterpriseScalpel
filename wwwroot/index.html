@@ -803,17 +803,31 @@
       border-bottom: none;
     }
 
-    .endpoints-table td:first-child,
+    /* Fixed layout: column widths come from the header row, so one long route or path cannot
+       squeeze the other columns; long text wraps inside its own cell instead. */
+    .endpoints-table {
+      table-layout: fixed;
+    }
+
     .endpoints-table th:first-child {
-      width: 1%;
+      width: 6.5rem;
+    }
+
+    .endpoints-table td:first-child {
       white-space: nowrap;
     }
 
-    .endpoints-table .route {
+    .endpoints-table th:nth-child(2) {
       width: 45%;
+    }
+
+    .endpoints-table td {
+      overflow-wrap: anywhere;
+    }
+
+    .endpoints-table .route {
       font-family: 'Space Mono', ui-monospace, monospace;
       color: #e2e8f0;
-      overflow-wrap: break-word;
     }
 
     .endpoints-table .source {
@@ -938,13 +952,12 @@
     }
 
     /* Outgoing calls */
-    .calls-table .route {
+    .calls-table th:nth-child(2) {
       width: 30%;
     }
 
-    .calls-table .target {
+    .calls-table th:nth-child(3) {
       width: 32%;
-      overflow-wrap: anywhere;
     }
 
     .target-address {
@@ -982,10 +995,163 @@
     .resolution-partial { color: #fbbf24; }
     .resolution-unresolved { color: #f87171; }
 
+    /* Dependency graph */
+    .dep-graph-scroll {
+      overflow-x: auto;
+      border: 1px solid rgba(148, 163, 184, 0.15);
+      border-radius: 10px;
+      background: #0f172a;
+      margin-bottom: 1rem;
+    }
+
+    /* Shrinks to fit the box on wide screens (never larger than its natural size); on phones it keeps
+       a readable minimum width and scrolls inside .dep-graph-scroll. Sizes are set inline from the layout. */
+    .dep-graph {
+      display: block;
+      height: auto;
+      margin: 0 auto;
+    }
+
+    .dep-edge {
+      fill: none;
+      opacity: 0.85;
+    }
+
+    .dep-edge-exact {
+      stroke: #34d399;
+    }
+
+    .dep-edge-probable {
+      stroke: #fbbf24;
+      stroke-dasharray: 6 5;
+    }
+
+    .dep-edge:hover {
+      opacity: 1;
+      filter: drop-shadow(0 0 3px rgba(255, 255, 255, 0.35));
+    }
+
+    .dep-node {
+      cursor: pointer;
+    }
+
+    .dep-node rect {
+      fill: #1e293b;
+      stroke: rgba(103, 232, 249, 0.55);
+      stroke-width: 1.5;
+    }
+
+    .dep-node:hover rect,
+    .dep-node:focus rect {
+      stroke: #67e8f9;
+      stroke-width: 2.5;
+    }
+
+    .dep-node:focus {
+      outline: none;
+    }
+
+    .dep-node-name {
+      fill: #e2e8f0;
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .dep-node-meta {
+      fill: #94a3b8;
+      font-size: 11px;
+    }
+
+    .confidence {
+      display: block;
+      width: fit-content;
+      font-size: 0.7rem;
+      font-weight: 700;
+      padding: 0.1rem 0.5rem;
+      border-radius: 999px;
+      border: 1px solid currentColor;
+    }
+
+    .confidence-exact { color: #34d399; }
+    .confidence-probable { color: #fbbf24; }
+
+    /* "Called from other services" in the impact results */
+    .impact-consumers {
+      margin-top: 1.5rem;
+      padding-top: 1.25rem;
+      border-top: 1px solid rgba(148, 163, 184, 0.15);
+    }
+
+    .impact-consumers h3 {
+      font-size: 1rem;
+      color: #e2e8f0;
+      margin-bottom: 0.35rem;
+    }
+
+    .consumer-list {
+      list-style: none;
+      display: grid;
+      /* minmax(0, 1fr): let items shrink below their longest unbreakable text (file paths) */
+      grid-template-columns: minmax(0, 1fr);
+      gap: 0.9rem;
+      margin-top: 0.75rem;
+    }
+
+    .consumer-list li {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+
+    /* "in orders · Handler (file:line)" goes on its own line and may wrap (tables keep it on one line) */
+    .consumer-endpoint .kind-tag {
+      display: block;
+      white-space: normal;
+      margin-top: 0.15rem;
+    }
+
+    .consumer-endpoint code {
+      color: #e2e8f0;
+      font-family: 'Space Mono', ui-monospace, monospace;
+      font-size: 0.85rem;
+    }
+
+    .consumer-callers {
+      list-style: none;
+      margin: 0.4rem 0 0 1rem;
+      display: grid;
+      gap: 0.35rem;
+      font-size: 0.85rem;
+      color: #cbd5e1;
+    }
+
+    .consumer-callers li {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.35rem 0.5rem;
+    }
+
+    .consumer-callers .source {
+      font-family: 'Space Mono', ui-monospace, monospace;
+      font-size: 0.75rem;
+      color: #94a3b8;
+    }
+
     /* Phones: each endpoint becomes a stacked block */
     @media (max-width: 640px) {
       .endpoints-table thead {
         display: none;
+      }
+
+      /* Long routes and file paths without break points must not widen the table past the screen */
+      .endpoints-table {
+        width: 100%;
+        table-layout: fixed;
+      }
+
+      .endpoints-table td {
+        min-width: 0;
+        overflow-wrap: anywhere;
       }
 
       .endpoints-table tr {
@@ -1508,7 +1674,7 @@
     <section class="card impact-section feature accent-impact" id="impactSection" aria-labelledby="impactTitle">
       <p class="feature-eyebrow">Feature · Change impact</p>
       <h2 id="impactTitle" class="impact-title">What will my change affect?</h2>
-      <p class="impact-intro">Enter the files or methods you're about to change. You'll get every requirement that has touched them, which is the list to retest before release.</p>
+      <p class="impact-intro">Enter the files or methods you're about to change. You'll get every requirement that has touched them, which is the list to retest before release. If the code contains HTTP endpoints, you'll also see which of the services you add here call them.</p>
 
       <form id="impactForm">
         <div class="config-group">
@@ -1547,8 +1713,8 @@
     <!-- Service Endpoints (API dependency map, phase 1) -->
     <section class="card impact-section feature accent-endpoints" id="routesSection" aria-labelledby="routesTitle">
       <p class="feature-eyebrow">Feature · API map</p>
-      <h2 id="routesTitle" class="impact-title">Which endpoints does each service expose, and what does it call?</h2>
-      <p class="impact-intro">Add the repositories of your .NET services. Trace Matrix reads their C# source and lists every HTTP endpoint each service exposes (controllers and minimal APIs) and every HTTP call it makes to other services (HttpClient, typed and named clients, Refit).</p>
+      <h2 id="routesTitle" class="impact-title">Which service depends on which?</h2>
+      <p class="impact-intro">Add the repositories of your .NET services. Trace Matrix reads their C# source, finds every HTTP endpoint each service exposes and every HTTP call it makes, and connects the calls to the endpoints they reach: a dependency graph of your services.</p>
 
       <form id="routesForm">
         <div class="form-group">

@@ -17,7 +17,11 @@ namespace Scalpel.Enterprise
         string Kind,
         string Handler,
         string File,
-        int Line);
+        int Line)
+    {
+        /// <summary>The .NET project (folder with a .csproj) the endpoint is declared in, when known.</summary>
+        public string? Project { get; init; }
+    }
 
     /// <summary>Something that looks like an endpoint but whose route could not be determined statically.</summary>
     public sealed record RouteWarning(string Service, string File, int Line, string Message);

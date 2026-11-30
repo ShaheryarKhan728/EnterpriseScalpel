@@ -79,6 +79,63 @@ namespace Scalpel.Enterprise
             return new ImpactResponse(requirements, targetResults, unmatched);
         }
 
+        /// <summary>
+        /// Endpoints declared in the changed files or methods, with every call (from the API map) that
+        /// reaches them. File targets match endpoints declared in that file; method targets
+        /// ("File.cs::Get" or "::Get") match the endpoint whose handler is that method.
+        /// </summary>
+        public static IReadOnlyList<ImpactConsumer> FindConsumers(ApiMapResult apiMap, IEnumerable<string> targets)
+        {
+            var graph = apiMap.Graph;
+            if (graph == null) return Array.Empty<ImpactConsumer>();
+
+            var labels = graph.Nodes.ToDictionary(n => n.Id, n => n.Label, StringComparer.OrdinalIgnoreCase);
+            string Label(string id) => labels.TryGetValue(id, out var l) ? l : id;
+            var consumers = new List<ImpactConsumer>();
+
+            foreach (var rawTarget in targets.Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => t.Trim()).Distinct())
+            {
+                var separator = rawTarget.IndexOf("::", StringComparison.Ordinal);
+                var filePart = NormalizePath(separator >= 0 ? rawTarget.Substring(0, separator) : rawTarget);
+                var methodPart = separator >= 0 ? rawTarget.Substring(separator + 2).Trim() : null;
+
+                foreach (var service in apiMap.Services)
+                {
+                    foreach (var endpoint in service.Endpoints)
+                    {
+                        // Targets may be repository-relative or prefixed with the repository name (as in reports)
+                        var fileMatches = filePart.Length == 0 && methodPart != null ||
+                                          PathMatches(endpoint.File, filePart) || PathMatches($"{service.Service}/{endpoint.File}", filePart);
+                        if (!fileMatches) continue;
+                        if (methodPart != null && !HandlerIs(endpoint.Handler, methodPart)) continue;
+
+                        var callers = graph.Dependencies
+                            .Where(d => d.Endpoint == endpoint && !d.From.Equals(d.To, StringComparison.OrdinalIgnoreCase))
+                            .Select(d => new ImpactCaller(Label(d.From), d.Call.Caller, d.Call.File, d.Call.Line, d.Confidence))
+                            .Distinct()
+                            .ToList();
+                        var node = graph.Dependencies.FirstOrDefault(d => d.Endpoint == endpoint)?.To
+                                   ?? (endpoint.Project != null && graph.Nodes.Any(n => n.Id == $"{service.Service}/{endpoint.Project}")
+                                       ? $"{service.Service}/{endpoint.Project}"
+                                       : service.Service);
+
+                        consumers.Add(new ImpactConsumer(rawTarget, $"{endpoint.HttpMethod} {endpoint.Route}", Label(node),
+                            endpoint.Handler, endpoint.File, endpoint.Line, callers));
+                    }
+                }
+            }
+
+            return consumers
+                .OrderByDescending(c => c.Callers.Count)
+                .ThenBy(c => c.Endpoint, StringComparer.Ordinal)
+                .ToList();
+        }
+
+        /// <summary>"OrdersController.Get" or "Handlers.Get" has method "Get".</summary>
+        private static bool HandlerIs(string handler, string method) =>
+            handler.Equals(method, StringComparison.OrdinalIgnoreCase) ||
+            handler.EndsWith("." + method, StringComparison.OrdinalIgnoreCase);
+
         private static IReadOnlyList<string> Sorted(IEnumerable<string> reqs) =>
             reqs.OrderBy(r => r, StringComparer.OrdinalIgnoreCase).ToList();
 

@@ -20,16 +20,43 @@ namespace Scalpel.Enterprise
         /// <summary>Configuration keys (case-insensitive, ':'-separated) to values, first file wins.</summary>
         public Dictionary<string, string> ConfigValues { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>.NET projects in the repository: folder ("" for the root) and project name, deepest folder first.</summary>
+        public List<(string folder, string name)> Projects { get; } = new();
+
         private readonly Dictionary<SyntaxTree, string> _fileOf = new();
 
         private SourceIndex() { }
 
-        /// <summary>Builds an index from in-memory C# sources and optional JSON configuration files.</summary>
+        /// <summary>
+        /// The .NET project a file belongs to: the project whose folder contains it most specifically,
+        /// e.g. "src/Catalog.API/Apis/CatalogApi.cs" -> "Catalog.API". Null when there are no projects.
+        /// </summary>
+        public string? ProjectOf(string relativeFile)
+        {
+            var file = relativeFile.Replace('\\', '/');
+            foreach (var (folder, name) in Projects)
+            {
+                if (folder.Length == 0 || file.StartsWith(folder + "/", StringComparison.OrdinalIgnoreCase)) return name;
+            }
+            return null;
+        }
+
+        /// <summary>Builds an index from in-memory C# sources and optional JSON configuration and .csproj files.</summary>
         public static SourceIndex FromSources(
             IEnumerable<(string relativePath, string code)> files,
-            IEnumerable<(string relativePath, string json)>? configFiles = null)
+            IEnumerable<(string relativePath, string json)>? configFiles = null,
+            IEnumerable<string>? projectFiles = null)
         {
             var index = new SourceIndex();
+            foreach (var project in projectFiles ?? Enumerable.Empty<string>())
+            {
+                var path = project.Replace('\\', '/');
+                var slash = path.LastIndexOf('/');
+                index.Projects.Add((slash < 0 ? "" : path.Substring(0, slash), Path.GetFileNameWithoutExtension(path)));
+            }
+            // Deepest folder first, so nested projects win over a project at a parent folder
+            index.Projects.Sort((a, b) => b.folder.Length.CompareTo(a.folder.Length));
+
             foreach (var (path, code) in files)
             {
                 var file = path.Replace('\\', '/');
@@ -71,7 +98,9 @@ namespace Scalpel.Enterprise
                 .Where(f => f.json != null)
                 .Select(f => (f.relativePath, f.json!));
 
-            return FromSources(sources, configs);
+            var projects = tracked.Where(f => f.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase));
+
+            return FromSources(sources, configs, projects);
         }
 
         // ------------------------------------------------------------------ files
@@ -90,7 +119,7 @@ namespace Scalpel.Enterprise
 
         private static IEnumerable<string> ListTrackedFiles(string repositoryPath)
         {
-            var result = GitRunner.Run(new[] { "-c", "core.quotePath=false", "ls-files", "-z", "--", "*.cs", "*.json" }, repositoryPath);
+            var result = GitRunner.Run(new[] { "-c", "core.quotePath=false", "ls-files", "-z", "--", "*.cs", "*.json", "*.csproj" }, repositoryPath);
             if (result.ExitCode == 0)
             {
                 return result.Output.Split('\0', StringSplitOptions.RemoveEmptyEntries);
@@ -98,7 +127,8 @@ namespace Scalpel.Enterprise
 
             // Not a git repository: fall back to the file system, skipping build output.
             return Directory.EnumerateFiles(repositoryPath, "*.*", SearchOption.AllDirectories)
-                .Where(f => f.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                .Where(f => f.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ||
+                            f.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
                 .Select(f => Path.GetRelativePath(repositoryPath, f).Replace('\\', '/'))
                 .Where(f => !f.Split('/').Any(s => s is "bin" or "obj" or ".git" or "node_modules"));
         }

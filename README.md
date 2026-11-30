@@ -151,6 +151,25 @@ Each call is labelled:
 
 Not covered yet: gRPC, message queues, and URLs that come from a database or other runtime data.
 
+#### 7. Show Which Service Depends on Which
+The third step of the API dependency map: each outgoing call is connected to the endpoint it reaches.
+
+```bash
+dotnet run dependencies --repos https://github.com/org/web-app,https://github.com/org/orders-service,https://github.com/org/billing-service
+```
+
+Prints each link (caller → service called, with the routes) and the calls that could not be connected, and writes `scalpel-reports/api-dependencies.json`. In the web UI this is the **Dependencies** tab of the API map: a diagram of the services, a table per link with each call's match and reason, and the unconnected calls.
+
+How calls are matched:
+- **On the path first.** Literal segments must be equal, a route parameter matches any value, optional parameters may be missing and a catch-all takes the rest. The HTTP method must agree unless either side is `ANY`. When several routes match, the most specific one wins.
+- **Exact:** the call's base address host names the service whose route matched (for example `catalog-api` ↔ `Catalog.API`, `orders.internal` ↔ `orders`).
+- **Probable:** the route matches but the host does not confirm the service, for example when the base address is unknown. A path that matches the end of a route (`/catalog-items` ↔ `/api/catalog-items`) is also probable, because the base address may add the beginning.
+- **Not connected**, with the reason: the URL is only known at runtime, no analysed service exposes the route, the path has no fixed part to match on (such as `/`), or the host is an external API (for example `api.stripe.com`).
+
+A repository that contains several .NET projects with endpoints or calls (a monorepo) gets one node per project, for example `Catalog.API (eShop)`, so calls between its projects show as links.
+
+Add every service that calls or is called: a call can only be connected to an endpoint of a repository you include.
+
 What is recognised:
 - **Controllers:** `[Route]`, `[HttpGet]`/`[HttpPost]`/…, `[AcceptVerbs]`, the `[controller]`, `[action]` and `[area]` tokens, `[ActionName]`, `[NonAction]`, absolute (`/` or `~/`) action routes, and routes and actions inherited from base controllers.
 - **Conventional routing:** `MapControllerRoute` and `MapDefaultControllerRoute` for controllers without route attributes.
@@ -248,6 +267,8 @@ Response:
 ```
 A target can be a file name, a path ending (matched on folder boundaries), `File.cs::Method`, or `::Method` for that method in any file (method matching is C# only). Up to 20 targets per request.
 
+When the changed code contains HTTP endpoints, the response also has `consumers`: each endpoint (method and route, handler, file and line) with the places in the other repositories of the request that call it (`from`, `caller`, `file`, `line`, `confidence`). Include the repositories of the calling services to see them.
+
 #### API map: endpoints and outgoing calls
 ```
 POST /api/api-map
@@ -256,6 +277,8 @@ Content-Type: application/json
 { "repositories": ["https://github.com/org/web-app", "https://github.com/org/orders-service"] }
 ```
 Returns, for each service, both its `endpoints` (as in `/api/routes`) and its `calls`: `httpMethod`, `path`, `normalizedPath`, `baseAddress`, `targetHost`, `baseAddressSource`, `kind` (httpclient or refit), `client`, `caller`, `file`, `line`, `resolution` (resolved, partial or unresolved) and `note`. Each repository is cloned once.
+
+The response also has a `graph`: `nodes` (services, or projects of a monorepo), `edges` (caller → callee with call, exact and probable counts and the routes), `dependencies` (each matched call with `confidence` exact or probable and a `reason`) and `unmatched` (calls not connected, with `category` unresolved, no-endpoint or external and a `reason`).
 
 #### Service endpoints (API dependency map, phase 1)
 ```

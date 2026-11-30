@@ -122,6 +122,19 @@ namespace Scalpel.Enterprise
                     if (callRepos.Count == 0) callRepos.Add(Directory.GetCurrentDirectory());
                     PrintAndExportCalls(MapRepositoryApis(callRepos, fromApi: false));
                     break;
+                case "dependencies":
+                    var depRepos = new List<string>();
+                    for (int i = 1; i < args.Length; i++)
+                    {
+                        if (args[i] == "--repos" && i + 1 < args.Length)
+                        {
+                            depRepos.AddRange(args[i + 1].Split(',').Select(r => r.Trim()).Where(r => r.Length > 0));
+                            i++;
+                        }
+                    }
+                    if (depRepos.Count == 0) depRepos.Add(Directory.GetCurrentDirectory());
+                    PrintAndExportDependencies(MapRepositoryApis(depRepos, fromApi: false));
+                    break;
                 default:
                     ShowHelp();
                     break;
@@ -223,6 +236,40 @@ namespace Scalpel.Enterprise
             }
 
             return results;
+        }
+
+        private void PrintAndExportDependencies(ApiMapResult result)
+        {
+            var graph = result.Graph!;
+            var labels = graph.Nodes.ToDictionary(n => n.Id, n => n.Label, StringComparer.OrdinalIgnoreCase);
+            string Label(string id) => labels.TryGetValue(id, out var l) ? l : id;
+
+            Console.WriteLine($"\n🕸️  Dependency graph: {graph.Nodes.Count} node(s), {graph.Edges.Count} dependency link(s)");
+            foreach (var edge in graph.Edges)
+            {
+                Console.WriteLine($"\n   {Label(edge.From)}  ->  {Label(edge.To)}   ({edge.Calls} call(s): {edge.Exact} exact, {edge.Probable} probable)");
+                foreach (var route in edge.Routes) Console.WriteLine($"      {route}");
+            }
+
+            if (graph.Unmatched.Count > 0)
+            {
+                Console.WriteLine($"\n⚠️  {graph.Unmatched.Count} call(s) not connected to an analysed endpoint:");
+                foreach (var group in graph.Unmatched.GroupBy(u => u.Category).OrderBy(g => g.Key, StringComparer.Ordinal))
+                {
+                    Console.WriteLine($"   {group.Key}: {group.Count()}");
+                    foreach (var u in group.Take(10))
+                    {
+                        Console.WriteLine($"      {Label(u.From)}  {u.Call.HttpMethod} {u.Call.Path ?? "(URL unresolved)"}  ({u.Call.File}:{u.Call.Line})  {u.Reason}");
+                    }
+                    if (group.Count() > 10) Console.WriteLine($"      ... and {group.Count() - 10} more (see the JSON file)");
+                }
+            }
+
+            var outputDir = Path.GetFullPath(_config.OutputDirectory);
+            Directory.CreateDirectory(outputDir);
+            var path = Path.Combine(outputDir, "api-dependencies.json");
+            File.WriteAllText(path, JsonSerializer.Serialize(result, new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true }));
+            _logger.Success($"Dependency map exported to: {path}");
         }
 
         private void PrintAndExportCalls(ApiMapResult result)
@@ -356,8 +403,10 @@ namespace Scalpel.Enterprise
                     for (var n = 2; !usedNames.Add(name); n++) name = $"{baseName}-{n}";
 
                     var index = SourceIndex.FromRepository(workDir);
-                    var (endpoints, routeWarnings) = RouteExtractor.Extract(name, index);
-                    var calls = HttpCallExtractor.Extract(name, index);
+                    var (rawEndpoints, routeWarnings) = RouteExtractor.Extract(name, index);
+                    // Tag each endpoint and call with its .NET project, so a monorepo's projects become separate graph nodes
+                    var endpoints = rawEndpoints.Select(e => e with { Project = index.ProjectOf(e.File) }).ToList();
+                    var calls = HttpCallExtractor.Extract(name, index).Select(c => c with { Project = index.ProjectOf(c.File) }).ToList();
 
                     services.Add(new ServiceApiMap(
                         name,
@@ -375,7 +424,11 @@ namespace Scalpel.Enterprise
                 }
             }
 
-            return new ApiMapResult(services, warnings);
+            // Phase 3: connect calls to the endpoints they reach
+            var graph = DependencyMatcher.Build(services);
+            _logger.Info($"[API MAP] dependency graph: {graph.Nodes.Count} node(s), {graph.Edges.Count} edge(s), " +
+                         $"{graph.Dependencies.Count} matched call(s), {graph.Unmatched.Count} unmatched");
+            return new ApiMapResult(services, warnings) { Graph = graph };
         }
 
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, AnalysisResult> _sampleAnalysisCache = new();
@@ -1354,6 +1407,19 @@ namespace Scalpel.Enterprise
                     }
 
                     var impact = ImpactService.FindImpact(analysis, request.Targets!, tickets);
+
+                    // Which other services call endpoints in the changed code (API map). Best effort:
+                    // a failure here must not hide the requirement results.
+                    try
+                    {
+                        var apiMap = await Task.Run(() => MapRepositoryApis(repos, fromApi: true));
+                        impact = impact with { Consumers = ImpactService.FindConsumers(apiMap, request.Targets!) };
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.Warning($"Impact: API map unavailable: {ex.Message}");
+                    }
+
                     ctx.Response.ContentType = "application/json";
                     await ctx.Response.WriteAsync(JsonSerializer.Serialize(impact, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
                 }
@@ -2338,6 +2404,9 @@ COMMANDS:
   calls [--repos ...]        List the HTTP calls each service makes (HttpClient,
                              typed/named clients, Refit) with their target;
                              writes scalpel-reports/api-calls.json
+  dependencies [--repos ...] Connect each call to the endpoint it reaches and
+                             show which service depends on which; writes
+                             scalpel-reports/api-dependencies.json
 
 ANALYSIS OPTIONS:
   --repos <repo1,repo2,...>  Specify multiple repository URLs or paths
