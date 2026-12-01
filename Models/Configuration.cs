@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
-namespace Scalpel.Enterprise
+namespace TraceMatrix
 {
     public class Configuration
     {

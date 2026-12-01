@@ -6,7 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 
-namespace Scalpel.Enterprise
+namespace TraceMatrix
 {
     /// <summary>
     /// JIRA Cloud API v3 integration

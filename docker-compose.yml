@@ -5,7 +5,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: enterprisescalpel
+    container_name: tracematrix
     ports:
       - "5000:5000"
     environment:

@@ -16,23 +16,23 @@ jobs:
         include:
           - os: ubuntu-latest
             rid: linux-x64
-            archive-name: EnterpriseScalpel-linux-x64.tar.gz
+            archive-name: TraceMatrix-linux-x64.tar.gz
 
           - os: ubuntu-latest
             rid: linux-arm64
-            archive-name: EnterpriseScalpel-linux-arm64.tar.gz
+            archive-name: TraceMatrix-linux-arm64.tar.gz
 
           - os: windows-latest
             rid: win-x64
-            archive-name: EnterpriseScalpel-win-x64.zip
+            archive-name: TraceMatrix-win-x64.zip
 
           - os: macos-latest
             rid: osx-x64
-            archive-name: EnterpriseScalpel-osx-x64.tar.gz
+            archive-name: TraceMatrix-osx-x64.tar.gz
 
           - os: macos-latest
             rid: osx-arm64
-            archive-name: EnterpriseScalpel-osx-arm64.tar.gz
+            archive-name: TraceMatrix-osx-arm64.tar.gz
 
     steps:
       - name: Checkout code
@@ -46,7 +46,7 @@ jobs:
       # Publish to an explicit folder: with -r <rid> the default output is
       # bin/Release/net8/<rid>/publish, which the old archive steps did not use.
       - name: Build and publish
-        run: dotnet publish EnterpriseScalpel.csproj -c Release -r ${{ matrix.rid }} --self-contained -o publish
+        run: dotnet publish TraceMatrix.csproj -c Release -r ${{ matrix.rid }} --self-contained -o publish
 
       - name: Create archive (Linux/macOS)
         if: runner.os != 'Windows'

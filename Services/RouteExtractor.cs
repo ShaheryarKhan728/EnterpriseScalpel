@@ -2,7 +2,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
-namespace Scalpel.Enterprise
+namespace TraceMatrix
 {
     /// <summary>
     /// Phase 1 of the API dependency map: finds the HTTP endpoints a service exposes by reading its

@@ -5,7 +5,7 @@ using System.Net.Http;
 using System.Text.Json;
 using System.Threading.Tasks;
 
-namespace Scalpel.Enterprise
+namespace TraceMatrix
 {
     /// <summary>
     /// ClickUp API v2 integration

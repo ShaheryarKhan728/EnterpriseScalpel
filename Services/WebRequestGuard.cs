@@ -1,7 +1,7 @@
 using System.Net.Http.Headers;
 using Microsoft.AspNetCore.Http;
 
-namespace Scalpel.Enterprise
+namespace TraceMatrix
 {
     /// <summary>
     /// Cheap request checks for the state-changing API endpoint:

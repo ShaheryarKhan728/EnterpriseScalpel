@@ -3,7 +3,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
-namespace Scalpel.Enterprise
+namespace TraceMatrix
 {
     /// <summary>
     /// A parsed view of one repository's C# source (syntax only, no build) shared by the API map

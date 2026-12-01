@@ -1,7 +1,7 @@
-using Scalpel.Enterprise;
+using TraceMatrix;
 using Xunit;
 
-namespace EnterpriseScalpel.Tests;
+namespace TraceMatrix.Tests;
 
 public class RouteExtractorTests
 {

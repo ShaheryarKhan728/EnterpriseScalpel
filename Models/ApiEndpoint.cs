@@ -1,4 +1,4 @@
-namespace Scalpel.Enterprise
+namespace TraceMatrix
 {
     /// <summary>An HTTP endpoint a service exposes (provider side of the API dependency map).</summary>
     /// <param name="Service">Repository / service name.</param>

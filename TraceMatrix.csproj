@@ -14,7 +14,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <InternalsVisibleTo Include="EnterpriseScalpel.Tests" />
+    <InternalsVisibleTo Include="TraceMatrix.Tests" />
   </ItemGroup>
 
 </Project>

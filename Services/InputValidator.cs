@@ -1,6 +1,6 @@
 using System.Text.RegularExpressions;
 
-namespace Scalpel.Enterprise
+namespace TraceMatrix
 {
     /// <summary>
     /// Validation for values that reach git or the file system. Validation is a second layer:

@@ -1,6 +1,6 @@
 using System;
 
-namespace Scalpel.Enterprise
+namespace TraceMatrix
 {
     /// <summary>
     /// Factory for creating platform-specific PM integration instances

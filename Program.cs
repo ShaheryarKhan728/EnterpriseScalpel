@@ -1,4 +1,4 @@
-﻿using Scalpel.Enterprise;
+﻿using TraceMatrix;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 
@@ -8,7 +8,7 @@ internal class Program
     {
         var config = Configuration.LoadFromFile("scalpel.config.json");
         var logger = new ConsoleLogger();
-        var scalpel = new EnterpriseScalpel(config, logger);
+        var scalpel = new TraceMatrixApp(config, logger);
 
         if (args.Length > 0)
         {

@@ -1,11 +1,11 @@
-# Multi-stage build for EnterpriseScalpel
+# Multi-stage build for Trace Matrix
 # Stage 1: Build
 FROM mcr.microsoft.com/dotnet/sdk:8.0 AS builder
 
 WORKDIR /src
 
 # Copy project files
-COPY ["EnterpriseScalpel.csproj", "."]
+COPY ["TraceMatrix.csproj", "."]
 COPY "Logging/" "Logging/"
 COPY "Models/" "Models/"
 COPY "Services/" "Services/"
@@ -14,9 +14,9 @@ COPY "Program.cs" "."
 COPY "scalpel.config.json" "."
 
 # Restore and build
-RUN dotnet restore "EnterpriseScalpel.csproj"
-RUN dotnet build "EnterpriseScalpel.csproj" --configuration Release --no-restore
-RUN dotnet publish "EnterpriseScalpel.csproj" --configuration Release --no-build --output /app/publish
+RUN dotnet restore "TraceMatrix.csproj"
+RUN dotnet build "TraceMatrix.csproj" --configuration Release --no-restore
+RUN dotnet publish "TraceMatrix.csproj" --configuration Release --no-build --output /app/publish
 
 # Stage 2: Runtime (ASP.NET runtime only - no SDK/compilers in the shipped image)
 FROM mcr.microsoft.com/dotnet/aspnet:8.0
@@ -47,5 +47,5 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 USER $APP_UID
 
 # Run the application
-ENTRYPOINT ["dotnet", "/app/EnterpriseScalpel.dll"]
+ENTRYPOINT ["dotnet", "/app/TraceMatrix.dll"]
 CMD ["serve"]

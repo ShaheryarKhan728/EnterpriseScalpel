@@ -10,12 +10,12 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
-namespace Scalpel.Enterprise
+namespace TraceMatrix
 {
     /// <summary>
     /// Enterprise-grade requirement traceability and impact analysis tool
     /// </summary>
-    public class EnterpriseScalpel
+    public class TraceMatrixApp
     {
         private readonly Configuration _config;
         private readonly ILogger _logger;
@@ -37,7 +37,7 @@ namespace Scalpel.Enterprise
             throw new InvalidOperationException($"RequirementPattern in scalpel.config.json is invalid. {error}");
         }
 
-        public EnterpriseScalpel(Configuration config, ILogger logger)
+        public TraceMatrixApp(Configuration config, ILogger logger)
         {
             _config = config;
             _logger = logger;
@@ -1238,7 +1238,7 @@ namespace Scalpel.Enterprise
             // Create builder with web root specified at initialization time (required in .NET 8)
             var options = new WebApplicationOptions
             {
-                ApplicationName = "EnterpriseScalpel",
+                ApplicationName = "TraceMatrix",
                 ContentRootPath = contentRoot,
                 WebRootPath = webRoot
             };

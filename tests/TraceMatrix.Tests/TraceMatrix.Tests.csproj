@@ -17,7 +17,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\EnterpriseScalpel.csproj" />
+    <ProjectReference Include="..\..\TraceMatrix.csproj" />
   </ItemGroup>
 
 </Project>

@@ -1,6 +1,6 @@
 using System.Text;
 
-namespace Scalpel.Enterprise
+namespace TraceMatrix
 {
     /// <summary>Helpers for combining and normalising ASP.NET Core route templates.</summary>
     public static class RouteTemplate

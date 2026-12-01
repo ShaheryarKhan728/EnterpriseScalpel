@@ -1,6 +1,6 @@
 using System.Diagnostics;
 
-namespace Scalpel.Enterprise
+namespace TraceMatrix
 {
     public sealed record GitResult(int ExitCode, string Output, string Error, bool TimedOut);
 

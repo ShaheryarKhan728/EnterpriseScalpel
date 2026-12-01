@@ -1,4 +1,4 @@
-namespace Scalpel.Enterprise
+namespace TraceMatrix
 {
     /// <summary>
     /// Phase 3 of the API dependency map: connects each outgoing call (phase 2) to the endpoint it

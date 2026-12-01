@@ -1,4 +1,4 @@
-namespace Scalpel.Enterprise
+namespace TraceMatrix
 {
     public class ConsoleLogger : ILogger
     {

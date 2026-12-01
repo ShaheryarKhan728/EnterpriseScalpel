@@ -2,7 +2,7 @@
 
 **Trace requirements through your codebase and actually understand what changed.**
 
-Trace Matrix (repository and binaries: `EnterpriseScalpel`) is a CLI + web tool I built to solve a very real problem:
+Trace Matrix is a CLI + web tool I built to solve a very real problem:
 Figuring out what a requirement actually touched across a large codebase — especially when changes are spread across multiple commits, files, and branches.
 Instead of guessing, this tool goes through your git history, picks out requirement IDs from commits, and maps them to the exact files and methods that were affected.
 
@@ -64,9 +64,9 @@ dotnet build
 
 ### Run Tests
 ```bash
-dotnet test EnterpriseScalpel.sln
+dotnet test TraceMatrix.sln
 ```
-The tests live in `tests/EnterpriseScalpel.Tests` (xUnit) and also run on every push and pull request (`.github/workflows/tests.yml`).
+The tests live in `tests/TraceMatrix.Tests` (xUnit) and also run on every push and pull request (`.github/workflows/tests.yml`).
 
 ## 💻 Usage
 
@@ -343,24 +343,27 @@ The API runs git on the server, so it is locked down by default:
 ## Project Structure
 
 ```
-EnterpriseScalpel/
+TraceMatrix/
 ├── Services/
-│   ├── EnterpriseScalpel.cs          # Main analysis engine
-│   └── ReportService.cs              # Report generation
-├── Models/
-│   ├── AnalysisResult.cs             # Analysis output structure
-│   ├── MethodInfo.cs                 # Method metadata
-│   ├── RequirementImpact.cs          # Requirement impact data
-│   ├── Hotspot.cs                    # Code hotspot definition
-│   ├── Configuration.cs              # Configuration model
-│   └── GenerateRequest.cs            # API request model
-├── Logging/
-│   ├── ILogger.cs                    # Logging interface
-│   └── ConsoleLogger.cs              # Console implementation
-├── wwwroot/                          # Web UI assets
+│   ├── TraceMatrixApp.cs             # CLI commands, web API and analysis engine
+│   ├── ReportService.cs              # HTML/CSV report generation
+│   ├── ImpactService.cs              # "What will my change affect?"
+│   ├── SourceIndex.cs                # Parsed C# source, constants and appsettings of a repository
+│   ├── RouteExtractor.cs             # API map: endpoints each service exposes
+│   ├── HttpCallExtractor.cs          # API map: HTTP calls each service makes
+│   ├── DependencyMatcher.cs          # API map: calls matched to endpoints, dependency graph
+│   ├── RouteTemplate.cs              # Route combining and normalising
+│   ├── GitRunner.cs                  # Safe git process execution
+│   ├── InputValidator.cs             # Validation of URLs, branches, requirement IDs, patterns
+│   ├── WebRequestGuard.cs            # Same-origin and content-type checks for the API
+│   └── PMIntegration.*.cs            # Jira, ClickUp and Azure DevOps clients
+├── Models/                           # Analysis, API map and request/response models
+├── Logging/                          # Logging interface and console logger
+├── wwwroot/                          # Web UI (index.html, app.js)
+├── tests/TraceMatrix.Tests/          # xUnit tests
 ├── scalpel.config.json               # Configuration file
 ├── Program.cs                        # Entry point
-└── EnterpriseScalpel.csproj         # Project file
+└── TraceMatrix.csproj                # Project file
 ```
 ## Contributing
 

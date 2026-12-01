@@ -1,4 +1,4 @@
-namespace Scalpel.Enterprise
+namespace TraceMatrix
 {
     /// <summary>
     /// Answers "I'm changing these files/methods, which requirements should I retest?" from a

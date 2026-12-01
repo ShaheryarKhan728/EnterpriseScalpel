@@ -1,7 +1,7 @@
 using System.Collections.Generic;
 using System.Text.Json.Serialization;
 
-namespace Scalpel.Enterprise
+namespace TraceMatrix
 {
     public class GenerateRequest
     {

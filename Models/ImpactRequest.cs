@@ -1,6 +1,6 @@
 using System.Text.Json.Serialization;
 
-namespace Scalpel.Enterprise
+namespace TraceMatrix
 {
     /// <summary>"What will my change affect?" request: repositories plus the files/methods being changed.</summary>
     public class ImpactRequest : GenerateRequest

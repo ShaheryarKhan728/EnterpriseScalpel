@@ -1,4 +1,4 @@
-namespace Scalpel.Enterprise
+namespace TraceMatrix
 {
     /// <summary>
     /// An outgoing HTTP call a service makes (consumer side of the API dependency map).
