@@ -561,6 +561,330 @@ function buildGraphSvg(graph, onNodeClick) {
   return { svg, isolated: graph.nodes.filter(n => !connected.has(n.id)) };
 }
 
+// ---------------------------------------------------------------------------
+// Network map: force-directed layout, tangling highlighted, hover/click/drag/zoom/pan/full screen
+// ---------------------------------------------------------------------------
+const REPO_COLORS = ['#38bdf8', '#a78bfa', '#f472b6', '#34d399', '#fbbf24', '#fb923c', '#60a5fa', '#2dd4bf', '#e879f9', '#a3e635'];
+
+/** Positions nodes with a simple physics simulation: linked nodes attract, all nodes repel. Deterministic. */
+function forceLayout(nodes, links) {
+  const n = nodes.length;
+  const pos = nodes.map((_, i) => {
+    const angle = (2 * Math.PI * i) / Math.max(n, 1);
+    const radius = 60 + n * 18;
+    return { x: Math.cos(angle) * radius, y: Math.sin(angle) * radius };
+  });
+  const index = new Map(nodes.map((node, i) => [node.id, i]));
+  const pairs = links.map(l => [index.get(l.from), index.get(l.to)]).filter(([a, b]) => a !== undefined && b !== undefined && a !== b);
+  const LENGTH = 190, REPULSION = 90000, SPRING = 0.035, GRAVITY = 0.012, STEPS = 450;
+
+  for (let step = 0; step < STEPS; step++) {
+    const cooling = 1 - step / STEPS;
+    const force = pos.map(() => ({ x: 0, y: 0 }));
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        let dx = pos[i].x - pos[j].x, dy = pos[i].y - pos[j].y;
+        if (dx === 0 && dy === 0) { dx = 0.1 * (i + 1); dy = 0.1 * (j + 1); }
+        const d2 = Math.max(dx * dx + dy * dy, 100);
+        const f = REPULSION / d2, d = Math.sqrt(d2);
+        force[i].x += (dx / d) * f; force[i].y += (dy / d) * f;
+        force[j].x -= (dx / d) * f; force[j].y -= (dy / d) * f;
+      }
+    }
+    pairs.forEach(([a, b]) => {
+      const dx = pos[b].x - pos[a].x, dy = pos[b].y - pos[a].y;
+      const d = Math.max(Math.sqrt(dx * dx + dy * dy), 1);
+      const f = (d - LENGTH) * SPRING;
+      force[a].x += (dx / d) * f; force[a].y += (dy / d) * f;
+      force[b].x -= (dx / d) * f; force[b].y -= (dy / d) * f;
+    });
+    pos.forEach((p, i) => {
+      force[i].x -= p.x * GRAVITY; force[i].y -= p.y * GRAVITY;
+      const len = Math.hypot(force[i].x, force[i].y);
+      const max = 30 * cooling + 1;
+      const scale = len > max ? max / len : 1;
+      p.x += force[i].x * scale; p.y += force[i].y * scale;
+    });
+  }
+  return new Map(nodes.map((node, i) => [node.id, pos[i]]));
+}
+
+function buildNetworkMap(graph, onNodeClick) {
+  const connected = new Set(graph.edges.flatMap(e => [e.from, e.to]));
+  const nodes = graph.nodes.filter(n => connected.has(n.id));
+  const coupling = new Map((graph.coupling || []).map(c => [c.node, c]));
+  const twoWay = new Set((graph.twoWay || []).flatMap(p => [`${p.a}|${p.b}`, `${p.b}|${p.a}`]));
+  const inCycle = new Set();
+  (graph.cycles || []).forEach(cycle => cycle.forEach((node, i) => inCycle.add(`${node}|${cycle[(i + 1) % cycle.length]}`)));
+  const services = [...new Set(nodes.map(n => n.service))].sort();
+  const colorOf = service => REPO_COLORS[services.indexOf(service) % REPO_COLORS.length];
+  const radiusOf = id => 16 + Math.min(coupling.get(id)?.calledBy || 0, 6) * 5;
+
+  const pos = forceLayout(nodes, graph.edges);
+  const wrapper = el('div', 'net-map');
+  const svg = svgEl('svg', {
+    class: 'net-svg', role: 'img', preserveAspectRatio: 'xMidYMid meet',
+    'aria-label': `Network map: ${plural(nodes.length, 'service')}, ${plural(graph.edges.length, 'link')}, ` +
+      `${(graph.twoWay || []).length} two-way ${(graph.twoWay || []).length === 1 ? 'dependency' : 'dependencies'}, ` +
+      `${plural((graph.cycles || []).length, 'cycle')}. The Tangling panel and the tables below list the same information.`
+  });
+
+  const defs = svgEl('defs');
+  [['exact', '#34d399'], ['probable', '#fbbf24'], ['twoway', '#f87171'], ['cycle', '#fb923c']].forEach(([id, color]) => {
+    const marker = svgEl('marker', { id: `net-arrow-${id}`, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse' });
+    marker.appendChild(svgEl('path', { d: 'M 0 0 L 10 5 L 0 10 z', fill: color }));
+    defs.appendChild(marker);
+  });
+  svg.appendChild(defs);
+  const viewport = svgEl('g', { class: 'net-viewport' });
+  const edgeLayer = svgEl('g');
+  const nodeLayer = svgEl('g');
+  viewport.appendChild(edgeLayer);
+  viewport.appendChild(nodeLayer);
+  svg.appendChild(viewport);
+
+  // Edges: a two-way pair is drawn once with arrows at both ends
+  const maxCalls = Math.max(...graph.edges.map(e => e.calls), 1);
+  const drawn = new Set();
+  const edgeEls = [];
+  graph.edges.forEach(e => {
+    const key = `${e.from}|${e.to}`;
+    const isTwoWay = twoWay.has(key);
+    if (isTwoWay && drawn.has(`${e.to}|${e.from}`)) return;
+    drawn.add(key);
+    const reverse = isTwoWay ? graph.edges.find(x => x.from === e.to && x.to === e.from) : null;
+    const kind = isTwoWay ? 'twoway' : inCycle.has(key) ? 'cycle' : e.exact > 0 ? 'exact' : 'probable';
+    const calls = e.calls + (reverse ? reverse.calls : 0);
+    const line = svgEl('line', {
+      class: `net-edge net-edge-${kind}${e.exact === 0 && (!reverse || reverse.exact === 0) ? ' net-edge-dashed' : ''}`,
+      'stroke-width': (1.6 + 3 * (calls / maxCalls)).toFixed(1),
+      'marker-end': `url(#net-arrow-${kind})`
+    });
+    if (isTwoWay) line.setAttribute('marker-start', `url(#net-arrow-${kind})`);
+    const routes = [...e.routes, ...(reverse ? reverse.routes.map(r => '(back) ' + r) : [])];
+    line.appendChild(svgEl('title', {}, `${isTwoWay ? 'Two-way dependency' : inCycle.has(key) ? 'Part of a cycle' : 'Dependency'} · ${calls} call(s)\n${routes.join('\n')}`));
+    edgeLayer.appendChild(line);
+    edgeEls.push({ line, from: e.from, to: e.to });
+  });
+
+  const nodeEls = new Map();
+  nodes.forEach(n => {
+    const c = coupling.get(n.id) || { calledBy: 0, calls: 0 };
+    const r = radiusOf(n.id);
+    const group = svgEl('g', { class: 'net-node', tabindex: 0, role: 'button',
+      'aria-label': `${n.label}: called by ${c.calledBy}, calls ${c.calls}. Press Enter to show its links.` });
+    group.appendChild(svgEl('circle', { r, fill: colorOf(n.service) }));
+    const name = n.project || n.service;
+    const labelText = name.length > 24 ? name.slice(0, 23) + '…' : name;
+    const metaText = `called by ${c.calledBy} · calls ${c.calls}`;
+    // Dark backing under the label so lines pass behind the text instead of through it
+    const labelWidth = Math.max(labelText.length * 7.6, metaText.length * 5.8) + 14;
+    group.appendChild(svgEl('rect', { class: 'net-label-bg', x: -labelWidth / 2, y: r + 3, width: labelWidth, height: 32, rx: 6 }));
+    group.appendChild(svgEl('text', { class: 'net-label', y: r + 16, 'text-anchor': 'middle' }, labelText));
+    group.appendChild(svgEl('text', { class: 'net-meta', y: r + 30, 'text-anchor': 'middle' }, metaText));
+    group.appendChild(svgEl('title', {}, n.label));
+    nodeLayer.appendChild(group);
+    nodeEls.set(n.id, { group, r });
+  });
+
+  function place() {
+    nodeEls.forEach(({ group }, id) => { const p = pos.get(id); group.setAttribute('transform', `translate(${p.x.toFixed(1)} ${p.y.toFixed(1)})`); });
+    edgeEls.forEach(({ line, from, to }) => {
+      const a = pos.get(from), b = pos.get(to);
+      const ra = nodeEls.get(from).r + 3, rb = nodeEls.get(to).r + 5;
+      const d = Math.max(Math.hypot(b.x - a.x, b.y - a.y), 1);
+      const ux = (b.x - a.x) / d, uy = (b.y - a.y) / d;
+      line.setAttribute('x1', (a.x + ux * ra).toFixed(1)); line.setAttribute('y1', (a.y + uy * ra).toFixed(1));
+      line.setAttribute('x2', (b.x - ux * rb).toFixed(1)); line.setAttribute('y2', (b.y - uy * rb).toFixed(1));
+    });
+  }
+  place();
+
+  // View box: fit everything, then zoom/pan by changing it
+  const fit = () => {
+    const xs = nodes.map(n => pos.get(n.id).x), ys = nodes.map(n => pos.get(n.id).y);
+    const pad = 90;
+    const minX = Math.min(...xs) - pad, maxX = Math.max(...xs) + pad, minY = Math.min(...ys) - pad, maxY = Math.max(...ys) + pad + 30;
+    return { x: minX, y: minY, w: Math.max(maxX - minX, 300), h: Math.max(maxY - minY, 240) };
+  };
+  let view = fit();
+  const applyView = () => svg.setAttribute('viewBox', `${view.x} ${view.y} ${view.w} ${view.h}`);
+  applyView();
+  const toSvg = (clientX, clientY) => {
+    const pt = svg.createSVGPoint(); pt.x = clientX; pt.y = clientY;
+    return pt.matrixTransform(svg.getScreenCTM().inverse());
+  };
+  const zoom = (factor, cx, cy) => {
+    const center = cx === undefined ? { x: view.x + view.w / 2, y: view.y + view.h / 2 } : toSvg(cx, cy);
+    const w = Math.min(Math.max(view.w * factor, 150), 8000), h = view.h * (w / view.w);
+    view = { x: center.x - (center.x - view.x) * (w / view.w), y: center.y - (center.y - view.y) * (h / view.h), w, h };
+    applyView();
+  };
+
+  // Highlight: a node, its neighbours and the links between them; everything else fades
+  let pinned = null;
+  function highlight(id) {
+    if (!id) {
+      svg.classList.remove('net-focus');
+      nodeEls.forEach(({ group }) => group.classList.remove('lit', 'pinned'));
+      edgeEls.forEach(({ line }) => line.classList.remove('lit'));
+      return;
+    }
+    const neighbours = new Set([id]);
+    edgeEls.forEach(({ line, from, to }) => {
+      const lit = from === id || to === id;
+      line.classList.toggle('lit', lit);
+      if (lit) { neighbours.add(from); neighbours.add(to); }
+    });
+    nodeEls.forEach(({ group }, nid) => { group.classList.toggle('lit', neighbours.has(nid)); group.classList.toggle('pinned', nid === pinned); });
+    svg.classList.add('net-focus');
+  }
+
+  // Pointer: drag a node, or pan by dragging the background; a press without movement is a click
+  let drag = null;
+  svg.addEventListener('pointerdown', ev => {
+    const nodeGroup = ev.target.closest('.net-node');
+    const id = nodeGroup ? [...nodeEls.entries()].find(([, v]) => v.group === nodeGroup)?.[0] : null;
+    drag = { id, start: toSvg(ev.clientX, ev.clientY), view: { ...view }, origin: id ? { ...pos.get(id) } : null, moved: false, x: ev.clientX, y: ev.clientY };
+    svg.setPointerCapture(ev.pointerId);
+  });
+  svg.addEventListener('pointermove', ev => {
+    if (!drag) {
+      const nodeGroup = ev.target.closest('.net-node');
+      if (!pinned) highlight(nodeGroup ? [...nodeEls.entries()].find(([, v]) => v.group === nodeGroup)?.[0] : null);
+      return;
+    }
+    if (Math.hypot(ev.clientX - drag.x, ev.clientY - drag.y) > 4) drag.moved = true;
+    if (!drag.moved) return;
+    if (drag.id) {
+      const p = toSvg(ev.clientX, ev.clientY);
+      pos.set(drag.id, { x: drag.origin.x + (p.x - drag.start.x), y: drag.origin.y + (p.y - drag.start.y) });
+      place();
+    } else {
+      const scale = view.w / svg.getBoundingClientRect().width;
+      view = { ...drag.view, x: drag.view.x - (ev.clientX - drag.x) * scale, y: drag.view.y - (ev.clientY - drag.y) * scale };
+      applyView();
+    }
+  });
+  svg.addEventListener('pointerup', ev => {
+    if (drag && !drag.moved) {
+      if (drag.id) {
+        pinned = pinned === drag.id ? null : drag.id;
+        highlight(pinned || drag.id);
+        if (pinned) onNodeClick(nodes.find(n => n.id === pinned));
+      } else {
+        pinned = null;
+        highlight(null);
+      }
+    }
+    drag = null;
+  });
+  svg.addEventListener('pointerleave', () => { if (!pinned && !drag) highlight(null); });
+  svg.addEventListener('wheel', ev => { ev.preventDefault(); zoom(ev.deltaY > 0 ? 1.12 : 1 / 1.12, ev.clientX, ev.clientY); }, { passive: false });
+
+  // Keyboard: focus highlights, Enter/Space pins and filters, Escape clears
+  nodeEls.forEach(({ group }, id) => {
+    group.addEventListener('focus', () => { if (!pinned) highlight(id); });
+    group.addEventListener('blur', () => { if (!pinned) highlight(null); });
+    group.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        pinned = id;
+        highlight(id);
+        onNodeClick(nodes.find(n => n.id === id));
+      } else if (ev.key === 'Escape') {
+        pinned = null;
+        highlight(null);
+      }
+    });
+  });
+
+  // Toolbar
+  const tools = el('div', 'net-tools');
+  const tool = (label, title, action) => {
+    const b = el('button', 'btn-small', label);
+    b.type = 'button';
+    b.title = title;
+    b.setAttribute('aria-label', title);
+    b.addEventListener('click', action);
+    tools.appendChild(b);
+    return b;
+  };
+  tool('+', 'Zoom in', () => zoom(1 / 1.25));
+  tool('−', 'Zoom out', () => zoom(1.25));
+  tool('Reset', 'Reset the view', () => { view = fit(); applyView(); pinned = null; highlight(null); });
+  const fullscreen = tool('Full screen', 'Show the map full screen', () => {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else wrapper.requestFullscreen?.();
+  });
+  document.addEventListener('fullscreenchange', () => {
+    fullscreen.textContent = document.fullscreenElement === wrapper ? 'Exit full screen' : 'Full screen';
+  });
+
+  // Legend
+  const legend = el('div', 'net-legend');
+  services.forEach(s => {
+    const item = el('span', 'net-legend-item');
+    const dot = el('span', 'net-legend-dot');
+    dot.style.background = colorOf(s);
+    item.appendChild(dot);
+    item.appendChild(document.createTextNode(s));
+    legend.appendChild(item);
+  });
+  [['net-key-exact', 'exact'], ['net-key-probable', 'probable (dashed)'], ['net-key-twoway', 'two-way'], ['net-key-cycle', 'in a cycle']].forEach(([cls, text]) => {
+    const item = el('span', 'net-legend-item');
+    item.appendChild(el('span', `net-legend-line ${cls}`));
+    item.appendChild(document.createTextNode(text));
+    legend.appendChild(item);
+  });
+  const sizeNote = el('span', 'net-legend-item', 'Bigger circle = called by more services');
+  legend.appendChild(sizeNote);
+
+  wrapper.appendChild(tools);
+  wrapper.appendChild(svg);
+  wrapper.appendChild(legend);
+  return wrapper;
+}
+
+/** Two-way dependencies, cycles and the most coupled services, as text. */
+function tanglingPanel(graph, labels) {
+  const box = el('div', 'tangling');
+  box.appendChild(el('h3', null, 'Tangling'));
+  const twoWay = graph.twoWay || [], cycles = graph.cycles || [], coupling = graph.coupling || [];
+
+  if (twoWay.length === 0 && cycles.length === 0) {
+    box.appendChild(el('p', 'panel-intro', 'No two-way dependencies or cycles between the analysed services.'));
+  }
+  if (twoWay.length > 0) {
+    box.appendChild(el('p', 'tangling-title tangling-twoway', `Two-way dependencies (${twoWay.length})`));
+    const list = el('ul');
+    twoWay.forEach(p => list.appendChild(el('li', null, `${labels(p.a)} ⇄ ${labels(p.b)}`)));
+    box.appendChild(list);
+  }
+  if (cycles.length > 0) {
+    box.appendChild(el('p', 'tangling-title tangling-cycle', `Cycles (${cycles.length})`));
+    const list = el('ul');
+    cycles.forEach(c => list.appendChild(el('li', null, [...c, c[0]].map(labels).join(' → '))));
+    box.appendChild(list);
+  }
+  if (coupling.length > 0) {
+    box.appendChild(el('p', 'tangling-title', 'Most coupled'));
+    const table = tableWithHeader('coupling-table', ['Service', 'Called by', 'Calls']);
+    const body = el('tbody');
+    coupling.slice(0, 8).forEach(c => {
+      const row = el('tr');
+      row.appendChild(el('td', null, labels(c.node)));
+      row.appendChild(el('td', null, String(c.calledBy)));
+      row.appendChild(el('td', null, String(c.calls)));
+      body.appendChild(row);
+    });
+    table.appendChild(body);
+    box.appendChild(table);
+    box.appendChild(el('p', 'panel-intro', '"Called by" is the risk of changing a service; "Calls" is how many services it needs to work.'));
+  }
+  return box;
+}
+
 function dependencyRow(d, labels) {
   const row = el('tr');
   row.dataset.search = `${labels(d.from)} ${labels(d.to)} ${d.call.httpMethod} ${d.call.path} ${d.endpoint.route} ${d.call.caller} ${d.call.file} ${d.endpoint.handler} ${d.confidence}`.toLowerCase();
@@ -595,17 +919,52 @@ function renderDependencies(panel, graph) {
       ? 'Calls were matched, but only within the same service. Add the repositories of the services they call to see links between them.'
       : 'No calls between the analysed services were found. Add every service that calls or is called to see their links.'));
   } else {
-    panel.appendChild(el('p', 'panel-intro',
-      'Who calls whom. Solid arrows have at least one exact match (the base address names the service); dashed arrows are matched on the path only. Click a service to filter the links below.'));
-    const { svg, isolated } = buildGraphSvg(graph, node => {
+    const filterTo = (node, scroll) => {
       const f = filterBox();
       f.value = node.project || node.service;
       f.dispatchEvent(new Event('input'));
-      panel.querySelector('.dep-groups')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    });
+      if (scroll) panel.querySelector('.dep-groups')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    };
+
+    // View switch: Map (network, shows tangling) or Layered (callers left, callees right)
+    let preferred = 'map';
+    try { preferred = localStorage.getItem('traceMatrix.depView') || 'map'; } catch { /* storage unavailable */ }
+    const switcher = el('div', 'view-switch');
+    switcher.setAttribute('role', 'group');
+    switcher.setAttribute('aria-label', 'Diagram view');
+    const views = { map: el('div', 'dep-view'), layered: el('div', 'dep-view') };
+
+    views.map.appendChild(el('p', 'panel-intro',
+      'Each circle is a service; lines join services that call each other. Hover or focus a service to spotlight its links, click it to pin the highlight and filter the links below. Drag circles, zoom with the wheel or the buttons, drag the background to pan.'));
+    views.map.appendChild(buildNetworkMap(graph, node => filterTo(node, false)));
+    views.map.appendChild(tanglingPanel(graph, labels));
+
+    views.layered.appendChild(el('p', 'panel-intro',
+      'Who calls whom. Solid arrows have at least one exact match (the base address names the service); dashed arrows are matched on the path only. Click a service to filter the links below.'));
+    const { svg, isolated } = buildGraphSvg(graph, node => filterTo(node, true));
     const scroller = el('div', 'dep-graph-scroll');
     scroller.appendChild(svg);
-    panel.appendChild(scroller);
+    views.layered.appendChild(scroller);
+
+    const buttons = {};
+    function show(name) {
+      Object.entries(views).forEach(([key, view]) => { view.hidden = key !== name; });
+      Object.entries(buttons).forEach(([key, b]) => b.setAttribute('aria-pressed', key === name ? 'true' : 'false'));
+      try { localStorage.setItem('traceMatrix.depView', name); } catch { /* storage unavailable */ }
+    }
+    [['map', 'Map'], ['layered', 'Layered']].forEach(([key, text]) => {
+      const b = el('button', 'btn-small view-switch-btn', text);
+      b.type = 'button';
+      b.addEventListener('click', () => show(key));
+      buttons[key] = b;
+      switcher.appendChild(b);
+    });
+
+    panel.appendChild(switcher);
+    panel.appendChild(views.map);
+    panel.appendChild(views.layered);
+    show(views[preferred] ? preferred : 'map');
+
     if (isolated.length > 0) {
       panel.appendChild(el('p', 'panel-intro', `Not connected to the others: ${isolated.map(n => n.label).join(', ')}.`));
     }

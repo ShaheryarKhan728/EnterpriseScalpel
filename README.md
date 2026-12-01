@@ -158,7 +158,11 @@ The third step of the API dependency map: each outgoing call is connected to the
 dotnet run dependencies --repos https://github.com/org/web-app,https://github.com/org/orders-service,https://github.com/org/billing-service
 ```
 
-Prints each link (caller → service called, with the routes) and the calls that could not be connected, and writes `scalpel-reports/api-dependencies.json`. In the web UI this is the **Dependencies** tab of the API map: a diagram of the services, a table per link with each call's match and reason, and the unconnected calls.
+Prints each link (caller → service called, with the routes) and the calls that could not be connected, and writes `scalpel-reports/api-dependencies.json`. In the web UI this is the **Dependencies** tab of the API map, with two views:
+- **Map** (default): a network map. Each circle is a service (bigger = called by more services, colour = repository) and lines join services that call each other: red with arrows at both ends for **two-way dependencies**, orange for links that are part of a **cycle**, dashed when matched on the path only. Hover or focus a service to spotlight its links, click it to pin the highlight and filter the tables, drag circles, zoom, pan and open it full screen. A **Tangling** panel lists the two-way dependencies, the cycles and the most coupled services (how many services call each one, and how many it calls).
+- **Layered**: callers on the left, the services they call on the right.
+
+Below the diagram: a table per link with each call's match and reason, and the calls that could not be connected. The CLI prints the same tangling summary.
 
 How calls are matched:
 - **On the path first.** Literal segments must be equal, a route parameter matches any value, optional parameters may be missing and a catch-all takes the rest. The HTTP method must agree unless either side is `ANY`. When several routes match, the most specific one wins.
@@ -166,7 +170,7 @@ How calls are matched:
 - **Probable:** the route matches but the host does not confirm the service, for example when the base address is unknown. A path that matches the end of a route (`/catalog-items` ↔ `/api/catalog-items`) is also probable, because the base address may add the beginning.
 - **Not connected**, with the reason: the URL is only known at runtime, no analysed service exposes the route, the path has no fixed part to match on (such as `/`), or the host is an external API (for example `api.stripe.com`).
 
-A repository that contains several .NET projects with endpoints or calls (a monorepo) gets one node per project, for example `Catalog.API (eShop)`, so calls between its projects show as links.
+A repository that contains several .NET projects with endpoints or calls (a monorepo) gets one node per project, for example `Catalog.API (eShop)`, so calls between its projects show as links. A host can also name the .NET project inside a repository whose folder has another name (host `tracematrix` reaches a repository containing `TraceMatrix.csproj`).
 
 Add every service that calls or is called: a call can only be connected to an endpoint of a repository you include.
 
@@ -278,7 +282,7 @@ Content-Type: application/json
 ```
 Returns, for each service, both its `endpoints` (as in `/api/routes`) and its `calls`: `httpMethod`, `path`, `normalizedPath`, `baseAddress`, `targetHost`, `baseAddressSource`, `kind` (httpclient or refit), `client`, `caller`, `file`, `line`, `resolution` (resolved, partial or unresolved) and `note`. Each repository is cloned once.
 
-The response also has a `graph`: `nodes` (services, or projects of a monorepo), `edges` (caller → callee with call, exact and probable counts and the routes), `dependencies` (each matched call with `confidence` exact or probable and a `reason`) and `unmatched` (calls not connected, with `category` unresolved, no-endpoint or external and a `reason`).
+The response also has a `graph`: `nodes` (services, or projects of a monorepo), `edges` (caller → callee with call, exact and probable counts and the routes), `dependencies` (each matched call with `confidence` exact or probable and a `reason`) and `unmatched` (calls not connected, with `category` unresolved, no-endpoint or external and a `reason`), `twoWay` (pairs that call each other), `cycles` (loops of three or more nodes) and `coupling` (per node: `calledBy` and `calls`).
 
 #### Service endpoints (API dependency map, phase 1)
 ```

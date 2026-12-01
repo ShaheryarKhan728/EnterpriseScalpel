@@ -704,7 +704,8 @@
       box-shadow: 0 0 0 3px rgba(6, 182, 212, 0.15);
     }
 
-    .routes-toolbar .btn-small {
+    /* Compact secondary buttons (toolbars, view switch, map tools) */
+    button.btn-small {
       background: transparent;
       color: #cbd5e1;
       border: 1px solid rgba(6, 182, 212, 0.35);
@@ -715,7 +716,7 @@
       width: auto;
     }
 
-    .routes-toolbar .btn-small:hover {
+    button.btn-small:hover {
       background: rgba(6, 182, 212, 0.12);
       box-shadow: none;
       transform: none;
@@ -1074,6 +1075,238 @@
 
     .confidence-exact { color: #34d399; }
     .confidence-probable { color: #fbbf24; }
+
+    /* Network map */
+    .view-switch {
+      display: inline-flex;
+      gap: 0.25rem;
+      margin-bottom: 0.75rem;
+    }
+
+    button.view-switch-btn[aria-pressed="true"] {
+      background: rgba(52, 211, 153, 0.18);
+      border-color: #34d399;
+      color: #e2e8f0;
+      font-weight: 700;
+    }
+
+    .net-label-bg {
+      fill: #0f172a;
+      opacity: 0.85;
+    }
+
+    .net-map {
+      position: relative;
+      border: 1px solid rgba(148, 163, 184, 0.15);
+      border-radius: 10px;
+      background: #0f172a;
+      margin-bottom: 1rem;
+    }
+
+    .net-map:fullscreen {
+      display: flex;
+      flex-direction: column;
+      border-radius: 0;
+    }
+
+    .net-svg {
+      display: block;
+      width: 100%;
+      height: 460px;
+      touch-action: none;
+      cursor: grab;
+    }
+
+    .net-map:fullscreen .net-svg {
+      flex: 1;
+      height: auto;
+    }
+
+    .net-tools {
+      position: absolute;
+      top: 0.6rem;
+      right: 0.6rem;
+      display: flex;
+      gap: 0.35rem;
+      z-index: 1;
+    }
+
+    .net-tools button.btn-small {
+      background: rgba(15, 23, 42, 0.9);
+      min-width: 2.2rem;
+      justify-content: center;
+    }
+
+    .net-edge {
+      transition: opacity 0.15s ease;
+    }
+
+    .net-edge-exact { stroke: #34d399; }
+    .net-edge-probable { stroke: #fbbf24; }
+    .net-edge-twoway { stroke: #f87171; }
+    .net-edge-cycle { stroke: #fb923c; }
+    .net-edge-dashed { stroke-dasharray: 7 5; }
+
+    .net-node {
+      cursor: pointer;
+      transition: opacity 0.15s ease;
+    }
+
+    .net-node circle {
+      stroke: #0f172a;
+      stroke-width: 3;
+    }
+
+    .net-node:hover circle,
+    .net-node:focus circle,
+    .net-node.pinned circle {
+      stroke: #e2e8f0;
+    }
+
+    .net-node:focus {
+      outline: none;
+    }
+
+    .net-label {
+      fill: #e2e8f0;
+      font-size: 13px;
+      font-weight: 700;
+      paint-order: stroke;
+      stroke: #0f172a;
+      stroke-width: 4px;
+    }
+
+    .net-meta {
+      fill: #94a3b8;
+      font-size: 11px;
+      paint-order: stroke;
+      stroke: #0f172a;
+      stroke-width: 4px;
+    }
+
+    /* Spotlight: everything not connected to the highlighted service fades */
+    .net-focus .net-node:not(.lit),
+    .net-focus .net-edge:not(.lit) {
+      opacity: 0.12;
+    }
+
+    .net-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem 1rem;
+      padding: 0.6rem 0.9rem;
+      border-top: 1px solid rgba(148, 163, 184, 0.12);
+      font-size: 0.78rem;
+      color: #94a3b8;
+    }
+
+    .net-legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+    }
+
+    .net-legend-dot {
+      width: 0.7rem;
+      height: 0.7rem;
+      border-radius: 50%;
+    }
+
+    .net-legend-line {
+      width: 1.4rem;
+      height: 0;
+      border-top: 3px solid;
+    }
+
+    .net-key-exact { border-color: #34d399; }
+    .net-key-probable { border-color: #fbbf24; border-top-style: dashed; }
+    .net-key-twoway { border-color: #f87171; }
+    .net-key-cycle { border-color: #fb923c; }
+
+    /* Tangling panel */
+    .tangling {
+      border: 1px solid rgba(248, 113, 113, 0.3);
+      border-radius: 10px;
+      padding: 1rem 1.1rem;
+      margin-bottom: 1rem;
+      background: rgba(248, 113, 113, 0.04);
+    }
+
+    .tangling h3 {
+      font-size: 1rem;
+      color: #e2e8f0;
+      margin-bottom: 0.5rem;
+    }
+
+    .tangling ul {
+      list-style: none;
+      display: grid;
+      gap: 0.3rem;
+      margin-bottom: 0.75rem;
+      color: #cbd5e1;
+      font-size: 0.9rem;
+      overflow-wrap: anywhere;
+    }
+
+    .tangling-title {
+      font-size: 0.8rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #94a3b8;
+      margin: 0.5rem 0 0.35rem;
+    }
+
+    .tangling-twoway { color: #f87171; }
+    .tangling-cycle { color: #fb923c; }
+
+    .coupling-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.85rem;
+      margin-bottom: 0.5rem;
+    }
+
+    .coupling-table th,
+    .coupling-table td {
+      text-align: left;
+      padding: 0.35rem 0.5rem;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+      color: #cbd5e1;
+    }
+
+    .coupling-table th {
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #94a3b8;
+    }
+
+    .coupling-table td:nth-child(n+2),
+    .coupling-table th:nth-child(n+2) {
+      text-align: right;
+      width: 6rem;
+    }
+
+    @media (max-width: 640px) {
+      .net-svg {
+        height: 360px;
+      }
+
+      /* Narrow number columns so the service name gets the width */
+      .coupling-table td:nth-child(n+2),
+      .coupling-table th:nth-child(n+2) {
+        width: 4.2rem;
+      }
+
+      .coupling-table th {
+        letter-spacing: 0;
+      }
+
+      .coupling-table td:first-child {
+        overflow-wrap: anywhere;
+      }
+    }
 
     /* "Called from other services" in the impact results */
     .impact-consumers {

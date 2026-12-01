@@ -236,6 +236,20 @@ public class DependencyMatcherTests
     }
 
     [Fact]
+    public void Host_can_name_the_project_inside_a_repository_with_a_different_name()
+    {
+        // Repository folder "EnterpriseScalpel" holds TraceMatrix.csproj; callers use host "tracematrix"
+        var g = DependencyMatcher.Build(new[]
+        {
+            Svc("EnterpriseScalpel", new[] { Ep("EnterpriseScalpel", "GET", "/api/health", project: "TraceMatrix") }),
+            Svc("release-dashboard", calls: new[] { Call("release-dashboard", "GET", "/api/health", host: "tracematrix", project: "ReleaseDashboard") }),
+        });
+
+        var d = Single(g);
+        Assert.Equal(("EnterpriseScalpel", MatchConfidence.Exact), (d.To, d.Confidence));
+    }
+
+    [Fact]
     public void Calls_to_the_same_node_are_dependencies_but_not_graph_edges()
     {
         var g = DependencyMatcher.Build(new[]
@@ -267,6 +281,43 @@ public class DependencyMatcherTests
         Assert.Equal(0, g.Nodes.Single(n => n.Id == "web").Endpoints);
         Assert.Equal(3, g.Nodes.Single(n => n.Id == "web").Calls);
         Assert.Equal(2, g.Nodes.Single(n => n.Id == "orders").Endpoints);
+    }
+
+    [Fact]
+    public void Two_way_dependencies_cycles_and_coupling_are_reported()
+    {
+        // dashboard <-> approvals (two-way), dashboard -> approvals -> notifications -> dashboard (cycle), dashboard -> tracematrix
+        var g = DependencyMatcher.Build(new[]
+        {
+            Svc("dashboard", new[] { Ep("dashboard", "GET", "/api/releases/{id}") },
+                new[] { Call("dashboard", "POST", "/api/approvals/{id}/request", host: "approvals"), Call("dashboard", "GET", "/api/health", host: "tracematrix") }),
+            Svc("approvals", new[] { Ep("approvals", "POST", "/api/approvals/{id}/request") },
+                new[] { Call("approvals", "GET", "/api/releases/{id}", host: "dashboard"), Call("approvals", "POST", "/api/notifications", host: "notifications") }),
+            Svc("notifications", new[] { Ep("notifications", "POST", "/api/notifications") },
+                new[] { Call("notifications", "GET", "/api/releases/{id}", host: "dashboard") }),
+            Svc("tracematrix", new[] { Ep("tracematrix", "GET", "/api/health") }),
+        });
+
+        Assert.Equal(new ApiTwoWayDependency("approvals", "dashboard"), Assert.Single(g.TwoWay));
+        Assert.Equal(new[] { "approvals", "notifications", "dashboard" }, Assert.Single(g.Cycles));
+
+        var dashboard = g.Coupling.Single(c => c.Node == "dashboard");
+        Assert.Equal((2, 2), (dashboard.CalledBy, dashboard.Calls));
+        Assert.Equal("dashboard", g.Coupling[0].Node); // most coupled first
+        Assert.Equal((1, 0), (g.Coupling.Single(c => c.Node == "tracematrix").CalledBy, g.Coupling.Single(c => c.Node == "tracematrix").Calls));
+    }
+
+    [Fact]
+    public void Graph_without_loops_has_no_two_way_or_cycles()
+    {
+        var g = DependencyMatcher.Build(new[]
+        {
+            Svc("orders", new[] { Ep("orders", "GET", "/api/orders") }),
+            Svc("web", calls: new[] { Call("web", "GET", "/api/orders", host: "orders") }),
+        });
+
+        Assert.Empty(g.TwoWay);
+        Assert.Empty(g.Cycles);
     }
 
     [Theory]

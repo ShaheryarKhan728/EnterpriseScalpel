@@ -251,6 +251,19 @@ namespace TraceMatrix
                 foreach (var route in edge.Routes) Console.WriteLine($"      {route}");
             }
 
+            if (graph.TwoWay.Count > 0 || graph.Cycles.Count > 0)
+            {
+                Console.WriteLine("\n🔁 Tangling:");
+                foreach (var pair in graph.TwoWay) Console.WriteLine($"   two-way: {Label(pair.A)}  <->  {Label(pair.B)}");
+                foreach (var cycle in graph.Cycles) Console.WriteLine($"   cycle:   {string.Join("  ->  ", cycle.Select(Label))}  ->  {Label(cycle[0])}");
+            }
+
+            if (graph.Coupling.Count > 0)
+            {
+                Console.WriteLine("\n📌 Most coupled (called by / calls):");
+                foreach (var c in graph.Coupling.Take(10)) Console.WriteLine($"   {Label(c.Node),-40} {c.CalledBy,3} / {c.Calls,-3}");
+            }
+
             if (graph.Unmatched.Count > 0)
             {
                 Console.WriteLine($"\n⚠️  {graph.Unmatched.Count} call(s) not connected to an analysed endpoint:");

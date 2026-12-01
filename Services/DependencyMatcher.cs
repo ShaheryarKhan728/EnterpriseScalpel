@@ -60,9 +60,23 @@ namespace TraceMatrix
                 nodes[id] = (service, project, n.endpoints + (endpoint ? 1 : 0), n.calls + (endpoint ? 0 : 1));
             }
 
+            // Names a host can use for a node: the service (repository) name and, for a node that stands for a
+            // whole repository, the names of the .NET projects inside it (a repo "EnterpriseScalpel" holding
+            // "TraceMatrix.csproj" is reachable as host "tracematrix").
+            var projectsOfService = services.ToDictionary(
+                s => s.Service,
+                s => s.Endpoints.Select(e => e.Project).Concat(s.Calls.Select(c => c.Project)).Where(p => p != null).Select(p => p!).Distinct().ToList(),
+                StringComparer.OrdinalIgnoreCase);
             var hostKeys = nodes.Keys.ToDictionary(
                 id => id,
-                id => NameKeys(nodes[id].service).Concat(nodes[id].project != null ? NameKeys(nodes[id].project!) : Enumerable.Empty<string>()).ToHashSet(),
+                id =>
+                {
+                    var (service, project, _, _) = nodes[id];
+                    var names = new List<string> { service };
+                    if (project != null) names.Add(project);
+                    else if (projectsOfService.TryGetValue(service, out var projects)) names.AddRange(projects);
+                    return names.SelectMany(NameKeys).ToHashSet();
+                },
                 StringComparer.OrdinalIgnoreCase);
 
             var dependencies = new List<ApiDependency>();
@@ -178,7 +192,78 @@ namespace TraceMatrix
                 .OrderBy(n => n.Id, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            return new ApiDependencyGraph(graphNodes, edges, dependencies, unmatched);
+            return new ApiDependencyGraph(graphNodes, edges, dependencies, unmatched)
+            {
+                TwoWay = FindTwoWay(edges),
+                Cycles = FindCycles(edges),
+                Coupling = graphNodes
+                    .Select(n => new ApiCoupling(n.Id,
+                        edges.Where(e => e.To.Equals(n.Id, StringComparison.OrdinalIgnoreCase)).Select(e => e.From).Distinct(StringComparer.OrdinalIgnoreCase).Count(),
+                        edges.Where(e => e.From.Equals(n.Id, StringComparison.OrdinalIgnoreCase)).Select(e => e.To).Distinct(StringComparer.OrdinalIgnoreCase).Count()))
+                    .Where(c => c.CalledBy + c.Calls > 0)
+                    .OrderByDescending(c => c.CalledBy + c.Calls)
+                    .ThenByDescending(c => c.CalledBy)
+                    .ThenBy(c => c.Node, StringComparer.OrdinalIgnoreCase)
+                    .ToList()
+            };
+        }
+
+        // ------------------------------------------------------------------ tangling
+
+        private const int MaxCycleLength = 8;
+        private const int MaxCycles = 50;
+
+        private static IReadOnlyList<ApiTwoWayDependency> FindTwoWay(IReadOnlyList<ApiGraphEdge> edges)
+        {
+            var links = edges.Select(e => (e.From, e.To)).ToHashSet();
+            return edges
+                .Where(e => string.Compare(e.From, e.To, StringComparison.OrdinalIgnoreCase) < 0 && links.Contains((e.To, e.From)))
+                .Select(e => new ApiTwoWayDependency(e.From, e.To))
+                .ToList();
+        }
+
+        /// <summary>
+        /// Elementary cycles of length 3..8 (two-node cycles are reported as two-way dependencies). Each cycle
+        /// is found once, from its smallest node, and the search stops after 50 cycles.
+        /// </summary>
+        private static IReadOnlyList<IReadOnlyList<string>> FindCycles(IReadOnlyList<ApiGraphEdge> edges)
+        {
+            var next = edges.GroupBy(e => e.From, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.Select(e => e.To).OrderBy(t => t, StringComparer.OrdinalIgnoreCase).ToList(), StringComparer.OrdinalIgnoreCase);
+            var nodes = edges.SelectMany(e => new[] { e.From, e.To }).Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+            var cycles = new List<IReadOnlyList<string>>();
+
+            foreach (var start in nodes)
+            {
+                var path = new List<string> { start };
+                var onPath = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { start };
+
+                void Walk(string node)
+                {
+                    if (cycles.Count >= MaxCycles || !next.TryGetValue(node, out var targets)) return;
+                    foreach (var target in targets)
+                    {
+                        if (target.Equals(start, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (path.Count >= 3) cycles.Add(path.ToList());
+                            continue;
+                        }
+                        // Only visit nodes "after" the start, so each cycle is found once (from its smallest node)
+                        if (onPath.Contains(target) || path.Count >= MaxCycleLength ||
+                            string.Compare(target, start, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        path.Add(target);
+                        onPath.Add(target);
+                        Walk(target);
+                        path.RemoveAt(path.Count - 1);
+                        onPath.Remove(target);
+                    }
+                }
+
+                Walk(start);
+                if (cycles.Count >= MaxCycles) break;
+            }
+            return cycles;
         }
 
         // ------------------------------------------------------------------ path matching

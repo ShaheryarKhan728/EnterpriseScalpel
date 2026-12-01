@@ -94,5 +94,20 @@ namespace TraceMatrix
         IReadOnlyList<ApiGraphNode> Nodes,
         IReadOnlyList<ApiGraphEdge> Edges,
         IReadOnlyList<ApiDependency> Dependencies,
-        IReadOnlyList<UnmatchedCall> Unmatched);
+        IReadOnlyList<UnmatchedCall> Unmatched)
+    {
+        /// <summary>Pairs of nodes that call each other (A -> B and B -> A).</summary>
+        public IReadOnlyList<ApiTwoWayDependency> TwoWay { get; init; } = Array.Empty<ApiTwoWayDependency>();
+
+        /// <summary>Dependency cycles of three or more nodes, each listed once, starting at its alphabetically first node.</summary>
+        public IReadOnlyList<IReadOnlyList<string>> Cycles { get; init; } = Array.Empty<IReadOnlyList<string>>();
+
+        /// <summary>How tangled each node is: how many other nodes call it and how many it calls.</summary>
+        public IReadOnlyList<ApiCoupling> Coupling { get; init; } = Array.Empty<ApiCoupling>();
+    }
+
+    public sealed record ApiTwoWayDependency(string A, string B);
+
+    /// <summary>CalledBy: distinct nodes that call this one (risk of changing it). Calls: distinct nodes it calls (fragility).</summary>
+    public sealed record ApiCoupling(string Node, int CalledBy, int Calls);
 }
