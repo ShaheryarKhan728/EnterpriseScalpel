@@ -369,7 +369,9 @@ function applyRoutesFilter(text) {
   const q = text.trim().toLowerCase();
   let visible = 0;
   routesResults.querySelectorAll('.api-panel:not([hidden]) details.service-group').forEach(group => {
-    const rows = group.querySelectorAll('tbody tr');
+    // Rows switched off by "Show endpoints not called..." are not part of the count
+    const rows = [...group.querySelectorAll('tbody tr')]
+      .filter(r => !(r.classList.contains('unused-row') && r.closest('.hide-unused')));
     let groupVisible = 0;
     rows.forEach(row => {
       const show = q === '' || row.dataset.search.includes(q);
@@ -1019,6 +1021,304 @@ function renderDependencies(panel, graph) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Endpoint usage: for each endpoint, which services call it (diagram + list)
+// ---------------------------------------------------------------------------
+
+/**
+ * Groups matched calls by the endpoint they reach. Returns one entry per endpoint of the analysed
+ * services: its provider node, and its consumers (calling node, call count, exact or probable, call sites).
+ */
+function buildEndpointUsage(data, graph) {
+  const nodeIds = new Set(graph.nodes.map(n => n.id));
+  const providerOf = e => (e.project && nodeIds.has(`${e.service}/${e.project}`) ? `${e.service}/${e.project}` : e.service);
+  const keyOf = e => `${providerOf(e)}|${e.httpMethod}|${e.route}|${e.file}|${e.line}`;
+
+  const usage = new Map();
+  data.services.forEach(s => s.endpoints.forEach(e => {
+    usage.set(keyOf(e), { endpoint: e, provider: providerOf(e), consumers: new Map() });
+  }));
+  graph.dependencies.forEach(d => {
+    const entry = usage.get(keyOf(d.endpoint));
+    if (!entry) return;
+    if (!entry.consumers.has(d.from)) entry.consumers.set(d.from, { node: d.from, calls: [], exact: 0, probable: 0 });
+    const consumer = entry.consumers.get(d.from);
+    consumer.calls.push(d.call);
+    if (d.confidence === 'exact') consumer.exact++; else consumer.probable++;
+  });
+
+  return [...usage.values()].map(u => {
+    const consumers = [...u.consumers.values()].sort((a, b) => b.calls.length - a.calls.length || a.node.localeCompare(b.node));
+    // "external": callers in other services (calls from the same service are listed but not counted as usage)
+    return { ...u, consumers, external: consumers.filter(c => c.node !== u.provider) };
+  });
+}
+
+function buildUsageDiagram(used, labels, onPick) {
+  const consumers = [...new Set(used.flatMap(u => u.external.map(c => c.node)))].sort((a, b) => labels(a).localeCompare(labels(b)));
+  const providers = [...new Set(used.map(u => u.provider))].sort((a, b) => labels(a).localeCompare(labels(b)));
+
+  const LEFT_W = 200, NODE_H = 40, NODE_GAP = 16, GAP_X = 170, ROW_H = 30, HEAD_H = 34, GROUP_GAP = 18, RIGHT_W = 360, PAD = 16;
+  const rows = new Map();
+  let y = PAD;
+  const groups = providers.map(p => {
+    const endpoints = used.filter(u => u.provider === p);
+    const top = y;
+    y += HEAD_H;
+    endpoints.forEach(u => { rows.set(u, y); y += ROW_H; });
+    y += GROUP_GAP;
+    return { provider: p, top, height: HEAD_H + endpoints.length * ROW_H, endpoints };
+  });
+  const rightHeight = y;
+  const leftHeight = PAD * 2 + consumers.length * NODE_H + (consumers.length - 1) * NODE_GAP;
+  const height = Math.max(rightHeight, leftHeight);
+  const leftTop = (height - leftHeight) / 2 + PAD;
+  const consumerY = new Map(consumers.map((c, i) => [c, leftTop + i * (NODE_H + NODE_GAP)]));
+  const width = PAD * 2 + LEFT_W + GAP_X + RIGHT_W;
+  const RX = PAD + LEFT_W + GAP_X;
+
+  const svg = svgEl('svg', {
+    viewBox: `0 0 ${width} ${height}`, class: 'usage-svg', role: 'img',
+    style: `width: 100%; max-width: ${width}px; min-width: ${Math.min(width, 560)}px;`,
+    'aria-label': `Endpoint usage: ${plural(used.length, 'endpoint')} called by ${plural(consumers.length, 'service')}. The list view shows the same information.`
+  });
+  const defs = svgEl('defs');
+  [['exact', '#34d399'], ['probable', '#fbbf24']].forEach(([id, color]) => {
+    const marker = svgEl('marker', { id: `use-arrow-${id}`, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto' });
+    marker.appendChild(svgEl('path', { d: 'M 0 0 L 10 5 L 0 10 z', fill: color }));
+    defs.appendChild(marker);
+  });
+  svg.appendChild(defs);
+
+  const lines = [];
+  const edgeLayer = svgEl('g');
+  svg.appendChild(edgeLayer);
+  const maxCalls = Math.max(...used.flatMap(u => u.external.map(c => c.calls.length)), 1);
+  used.forEach(u => u.external.forEach(c => {
+    const x1 = PAD + LEFT_W, y1 = consumerY.get(c.node) + NODE_H / 2, x2 = RX - 4, y2 = rows.get(u) + ROW_H / 2;
+    const kind = c.exact > 0 ? 'exact' : 'probable';
+    const path = svgEl('path', {
+      d: `M ${x1} ${y1} C ${x1 + GAP_X / 2} ${y1}, ${x2 - GAP_X / 2} ${y2}, ${x2} ${y2}`,
+      class: `use-edge use-edge-${kind}`, 'marker-end': `url(#use-arrow-${kind})`,
+      'stroke-width': (1.4 + 2 * (c.calls.length / maxCalls)).toFixed(1)
+    });
+    path.appendChild(svgEl('title', {}, `${labels(c.node)} → ${u.endpoint.httpMethod} ${u.endpoint.route}\n${plural(c.calls.length, 'call')} (${c.exact} exact, ${c.probable} probable)`));
+    edgeLayer.appendChild(path);
+    lines.push({ path, consumer: c.node, usage: u });
+  }));
+
+  const consumerEls = new Map();
+  consumers.forEach(c => {
+    const g = svgEl('g', { class: 'use-node', transform: `translate(${PAD} ${consumerY.get(c)})`, tabindex: 0, role: 'button',
+      'aria-label': `${labels(c)}: show the endpoints it calls` });
+    g.appendChild(svgEl('rect', { width: LEFT_W, height: NODE_H, rx: 10 }));
+    const name = labels(c);
+    g.appendChild(svgEl('text', { x: 12, y: 25, class: 'use-node-name' }, name.length > 24 ? name.slice(0, 23) + '…' : name));
+    g.appendChild(svgEl('title', {}, name));
+    svg.appendChild(g);
+    consumerEls.set(c, g);
+  });
+
+  const rowEls = new Map();
+  groups.forEach(group => {
+    const box = svgEl('g', { class: 'use-group' });
+    box.appendChild(svgEl('rect', { x: RX, y: group.top, width: RIGHT_W, height: group.height, rx: 10, class: 'use-group-box' }));
+    const title = labels(group.provider);
+    box.appendChild(svgEl('text', { x: RX + 12, y: group.top + 22, class: 'use-group-title' }, title.length > 40 ? title.slice(0, 39) + '…' : title));
+    svg.appendChild(box);
+    group.endpoints.forEach(u => {
+      const top = rows.get(u);
+      const g = svgEl('g', { class: 'use-row', transform: `translate(${RX} ${top})`, tabindex: 0, role: 'button',
+        'aria-label': `${u.endpoint.httpMethod} ${u.endpoint.route}: called by ${plural(u.external.length, 'service')}` });
+      g.appendChild(svgEl('rect', { x: 4, y: 2, width: RIGHT_W - 8, height: ROW_H - 4, rx: 6, class: 'use-row-bg' }));
+      g.appendChild(svgEl('text', { x: 14, y: ROW_H / 2 + 4, class: `use-method use-method-${u.endpoint.httpMethod}` }, u.endpoint.httpMethod));
+      const route = u.endpoint.route;
+      g.appendChild(svgEl('text', { x: 74, y: ROW_H / 2 + 4, class: 'use-route' }, route.length > 34 ? route.slice(0, 33) + '…' : route));
+      g.appendChild(svgEl('text', { x: RIGHT_W - 14, y: ROW_H / 2 + 4, class: 'use-count', 'text-anchor': 'end' }, `×${u.external.length}`));
+      g.appendChild(svgEl('title', {}, `${u.endpoint.httpMethod} ${route}\nCalled by: ${u.external.map(c => labels(c.node)).join(', ')}`));
+      svg.appendChild(g);
+      rowEls.set(u, g);
+    });
+  });
+
+  // Spotlight: an endpoint and its callers, or a service and the endpoints it calls
+  let pinned = null;
+  function spotlight(target) {
+    if (!target) {
+      svg.classList.remove('use-focus');
+      [...consumerEls.values(), ...rowEls.values()].forEach(e => e.classList.remove('lit'));
+      lines.forEach(l => l.path.classList.remove('lit'));
+      return;
+    }
+    const isConsumer = typeof target === 'string';
+    const litLines = lines.filter(l => isConsumer ? l.consumer === target : l.usage === target);
+    lines.forEach(l => l.path.classList.toggle('lit', litLines.includes(l)));
+    consumerEls.forEach((e, c) => e.classList.toggle('lit', isConsumer ? c === target : litLines.some(l => l.consumer === c)));
+    rowEls.forEach((e, u) => e.classList.toggle('lit', isConsumer ? litLines.some(l => l.usage === u) : u === target));
+    svg.classList.add('use-focus');
+  }
+  const bind = (element, target, filterText) => {
+    element.addEventListener('mouseenter', () => { if (!pinned) spotlight(target); });
+    element.addEventListener('mouseleave', () => { if (!pinned) spotlight(null); });
+    element.addEventListener('focus', () => { if (!pinned) spotlight(target); });
+    element.addEventListener('blur', () => { if (!pinned) spotlight(null); });
+    const pick = () => {
+      pinned = pinned === target ? null : target;
+      spotlight(pinned);
+      onPick(pinned ? filterText : '');
+    };
+    element.addEventListener('click', pick);
+    element.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); pick(); }
+      if (ev.key === 'Escape') { pinned = null; spotlight(null); onPick(''); }
+    });
+  };
+  consumerEls.forEach((e, c) => bind(e, c, labels(c)));
+  rowEls.forEach((e, u) => bind(e, u, u.endpoint.route));
+
+  const scroller = el('div', 'usage-scroll');
+  scroller.appendChild(svg);
+  return scroller;
+}
+
+function usageGroup(provider, entries, labels) {
+  const details = el('details', 'service-group');
+  details.open = true;
+  details.dataset.noun = 'endpoint';
+  const summary = el('summary');
+  summary.appendChild(el('span', 'service-name', labels(provider)));
+  const used = entries.filter(u => u.external.length > 0).length;
+  const stats = el('span', 'service-stats', `${plural(entries.length, 'endpoint')} · ${used} called by other services`);
+  stats.dataset.full = stats.textContent;
+  summary.appendChild(stats);
+  details.appendChild(summary);
+
+  const table = tableWithHeader('endpoints-table usage-table', ['Method', 'Endpoint', 'Called by', 'Call sites']);
+  const body = el('tbody');
+  entries.forEach(u => {
+    const row = el('tr');
+    if (u.external.length === 0) row.classList.add('unused-row');
+    row.dataset.search = `${u.endpoint.httpMethod} ${u.endpoint.route} ${u.endpoint.handler} ${u.consumers.map(c => labels(c.node)).join(' ')} ${u.consumers.flatMap(c => c.calls.map(k => k.caller + ' ' + k.file)).join(' ')}`.toLowerCase();
+
+    const methodCell = el('td');
+    methodCell.appendChild(el('span', `method-pill method-${u.endpoint.httpMethod}`, u.endpoint.httpMethod));
+    row.appendChild(methodCell);
+
+    const routeCell = el('td', 'route', u.endpoint.route);
+    routeCell.appendChild(el('div', 'source', `${u.endpoint.handler} (${u.endpoint.file}:${u.endpoint.line})`));
+    row.appendChild(routeCell);
+
+    const byCell = el('td', 'consumers-cell');
+    if (u.consumers.length === 0) {
+      byCell.appendChild(el('span', 'unknown-value', 'Not called by any analysed service'));
+    } else {
+      u.consumers.forEach(c => {
+        const chip = el('span', `consumer-chip ${c.node === u.provider ? 'consumer-self' : ''} ${c.exact > 0 ? 'consumer-exact' : 'consumer-probable'}`);
+        chip.appendChild(el('strong', null, labels(c.node)));
+        chip.appendChild(document.createTextNode(` ×${c.calls.length}${c.node === u.provider ? ' (same service)' : ''}`));
+        chip.title = `${c.exact} exact, ${c.probable} probable`;
+        byCell.appendChild(chip);
+      });
+    }
+    row.appendChild(byCell);
+
+    const sitesCell = el('td', 'handler');
+    u.consumers.forEach(c => c.calls.forEach(k => {
+      const site = el('div', 'call-site');
+      site.appendChild(el('div', null, k.caller));
+      site.appendChild(el('div', 'source', `${labels(c.node)} · ${k.file}:${k.line}`));
+      sitesCell.appendChild(site);
+    }));
+    row.appendChild(sitesCell);
+    body.appendChild(row);
+  });
+  table.appendChild(body);
+  details.appendChild(table);
+  const note = el('p', 'routes-empty no-match', 'No endpoints match the filter.');
+  note.hidden = true;
+  details.appendChild(note);
+  return details;
+}
+
+function renderEndpointUsage(panel, data, graph) {
+  const labelOf = new Map(graph.nodes.map(n => [n.id, n.label]));
+  const labels = id => labelOf.get(id) || id;
+  const usage = buildEndpointUsage(data, graph);
+  const used = usage.filter(u => u.external.length > 0)
+    .sort((a, b) => b.external.length - a.external.length || a.endpoint.route.localeCompare(b.endpoint.route));
+  const unusedCount = usage.length - used.length;
+
+  panel.appendChild(el('p', 'panel-intro',
+    `Which services call each endpoint. ${plural(used.length, 'endpoint')} ${used.length === 1 ? 'is' : 'are'} called by other services` +
+    (unusedCount > 0 ? `; ${unusedCount} ${unusedCount === 1 ? 'is' : 'are'} not called by any analysed service.` : '.')));
+
+  if (used.length === 0) {
+    panel.appendChild(el('p', 'routes-empty', 'No endpoint is called by another analysed service. Add the repositories of the calling services.'));
+  }
+
+  // Diagram | List switch, remembered like the dependency view
+  let preferred = 'diagram';
+  try { preferred = localStorage.getItem('traceMatrix.usageView') || 'diagram'; } catch { /* storage unavailable */ }
+  const switcher = el('div', 'view-switch');
+  switcher.setAttribute('role', 'group');
+  switcher.setAttribute('aria-label', 'Endpoint usage view');
+  const views = { diagram: el('div', 'dep-view'), list: el('div', 'dep-view') };
+  const buttons = {};
+  const filterBox = () => document.getElementById('routesFilter');
+
+  if (used.length > 0) {
+    views.diagram.appendChild(el('p', 'panel-intro',
+      'Calling services on the left, endpoints grouped by the service that owns them on the right. Hover or focus an endpoint to see who calls it, or a service to see what it calls; click to pin and filter the list.'));
+    views.diagram.appendChild(buildUsageDiagram(used, labels, text => {
+      const f = filterBox();
+      f.value = text;
+      f.dispatchEvent(new Event('input'));
+    }));
+  }
+
+  // List: one section per provider, most-called endpoints first; endpoints nobody calls are optional
+  const toggleWrap = el('label', 'usage-toggle');
+  const toggle = el('input');
+  toggle.type = 'checkbox';
+  toggleWrap.appendChild(toggle);
+  toggleWrap.appendChild(document.createTextNode(` Show endpoints not called by any analysed service (${unusedCount})`));
+  views.list.appendChild(toggleWrap);
+  const providers = [...new Set(usage.map(u => u.provider))].sort((a, b) => labels(a).localeCompare(labels(b)));
+  const listGroups = el('div', 'usage-groups');
+  providers.forEach(p => {
+    const entries = usage.filter(u => u.provider === p)
+      .sort((a, b) => b.external.length - a.external.length || a.endpoint.route.localeCompare(b.endpoint.route));
+    listGroups.appendChild(usageGroup(p, entries, labels));
+  });
+  views.list.appendChild(listGroups);
+  const applyUnused = () => {
+    listGroups.classList.toggle('hide-unused', !toggle.checked);
+    // Sections whose endpoints are all unused disappear with them
+    listGroups.querySelectorAll('details.service-group').forEach(d => {
+      d.hidden = !toggle.checked && d.querySelectorAll('tbody tr:not(.unused-row)').length === 0;
+    });
+  };
+  toggle.addEventListener('change', applyUnused);
+  applyUnused();
+
+  function show(name) {
+    Object.entries(views).forEach(([key, view]) => { view.hidden = key !== name; });
+    Object.entries(buttons).forEach(([key, b]) => b.setAttribute('aria-pressed', key === name ? 'true' : 'false'));
+    try { localStorage.setItem('traceMatrix.usageView', name); } catch { /* storage unavailable */ }
+  }
+  [['diagram', 'Diagram'], ['list', 'List']].forEach(([key, text]) => {
+    const b = el('button', 'btn-small view-switch-btn', text);
+    b.type = 'button';
+    b.addEventListener('click', () => show(key));
+    buttons[key] = b;
+    switcher.appendChild(b);
+  });
+  panel.appendChild(switcher);
+  panel.appendChild(views.diagram);
+  panel.appendChild(views.list);
+  show(used.length === 0 ? 'list' : (views[preferred] ? preferred : 'diagram'));
+}
+
 function renderApiMap(data) {
   lastRoutesResult = data;
   routesResults.replaceChildren();
@@ -1066,6 +1366,11 @@ function renderApiMap(data) {
       id: 'dependencies',
       label: `Dependencies (${graph.edges.length})`,
       render: panel => renderDependencies(panel, graph)
+    },
+    {
+      id: 'usage',
+      label: `Endpoint usage (${new Set(graph.dependencies.filter(d => d.from !== d.to).map(d => `${d.to}|${d.endpoint.httpMethod}|${d.endpoint.route}|${d.endpoint.file}|${d.endpoint.line}`)).size})`,
+      render: panel => renderEndpointUsage(panel, data, graph)
     },
     {
       id: 'endpoints',

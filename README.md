@@ -164,6 +164,10 @@ Prints each link (caller → service called, with the routes) and the calls that
 
 Below the diagram: a table per link with each call's match and reason, and the calls that could not be connected. The CLI prints the same tangling summary.
 
+The **Endpoint usage** tab shows the same links from the endpoint's side: which services call each endpoint.
+- **Diagram**: calling services on the left, endpoints grouped by the service that owns them on the right, a line from each caller to every endpoint it calls and a `×N` count of callers per endpoint. Hover or focus an endpoint to see who calls it, or a service to see what it calls; click to pin and filter the list.
+- **List**: one section per service, each endpoint with a chip per calling service (number of calls, exact or probable) and the call sites, most-called endpoints first. Endpoints that no analysed service calls are hidden unless you tick the box, which helps spot unused endpoints. Type a service name in the filter to see every endpoint it uses.
+
 How calls are matched:
 - **On the path first.** Literal segments must be equal, a route parameter matches any value, optional parameters may be missing and a catch-all takes the rest. The HTTP method must agree unless either side is `ANY`. When several routes match, the most specific one wins.
 - **Exact:** the call's base address host names the service whose route matched (for example `catalog-api` ↔ `Catalog.API`, `orders.internal` ↔ `orders`).
